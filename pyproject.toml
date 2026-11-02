@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loopgate"
+version = "0.1.0"
+description = "LangGraph + FastAPI microservice with async webhook thread resumption"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+  "langgraph>=0.2.45",
+  "langchain-core>=0.3.0",
+  "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/graph", "src/api", "src/agents"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
