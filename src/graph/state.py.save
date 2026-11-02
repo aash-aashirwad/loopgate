@@ -1,0 +1,27 @@
+from typing import Annotated, Dict, Any, List
+from typing_extensions import TypedDict
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
+
+class GraphState(TypedDict):
+    """
+    Central state schema representing the runtime telemetry ledger for loopgate.
+    """
+    # The primary query or topic target submitted by the user
+    topic: str
+    
+    # Internal agent messages and conversations tracked sequentially
+    messages: Annotated[List[BaseMessage], add_messages]
+    
+    # Raw unstructured content scraped from external search endpoints
+    raw_data: List[Dict[str, Any]]
+    
+    # Structured key metrics and summaries extracted from research data
+    extracted_metrics: Dict[str, Any]
+    
+    # Complete text draft of the final intelligence summary digest
+    compiled_digest: str
+    
+    # Validation status tracking human-in-the-loop manual triggers
+    # Options: "pending", "approved", "rejected"
+    approval_status: str

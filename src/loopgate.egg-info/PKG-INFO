@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: loopgate
+Version: 0.1.0
+Summary: Stateful multi-agent research pipeline featuring LangGraph interrupt checkpoints and Telegram webhook validation.
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: langgraph>=0.1.0
+Requires-Dist: langchain-core>=0.2.0
+Requires-Dist: langchain-openai>=0.1.0
+Requires-Dist: tavily-python>=0.3.0
+Requires-Dist: fastapi>=0.110.0
+Requires-Dist: uvicorn>=0.28.0
+Requires-Dist: python-dotenv>=1.0.1
