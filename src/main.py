@@ -1,80 +1,138 @@
-echo 'import asyncio
-import os
-from dotenv import load_dotenv
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+"""Command-line entry point for loopgate."""
 
-# Import the architectural components we built earlier
-from src.graph.state import GraphState
-from src.graph.nodes import research_node, digest_compiler_node
+from __future__ import annotations
 
-# Load active environment telemetry keys (.env file)
-load_dotenv()
+import argparse
+import asyncio
+import sys
 
-def assemble_graph():
-    """
-    Compiles individual node state machines, establishes routing edges, 
-    and instantiates the human-in-the-loop state verification gate.
-    """
-    # 1. Initialize the state machine graph using our custom schema ledger
-    workflow = StateGraph(GraphState)
-    
-    # 2. Add structural execution nodes to the graph layout
-    workflow.add_node("researcher", research_node)
-    workflow.add_node("compiler", digest_compiler_node)
-    
-    # 3. Formulate predictable sequence routes (Edges)
-    workflow.add_edge(START, "researcher")
-    workflow.add_edge("researcher", "compiler")
-    
-    # 4. Inject a hard stop (Interrupt Gate) after compilation.
-    # The graph will freeze its state data and wait for a manual stimulus before moving to END.
-    workflow.add_edge("compiler", END)
-    
-    # 5. Initialize the state persistence engine (In-memory checkpoint tracking)
-    memory_checkpointer = MemorySaver()
-    
-    # 6. Finalize execution compilation with fixed interrupt vectors
-    compiled_app = workflow.compile(
-        checkpointer=memory_checkpointer,
-        interrupt_before=[END]  # Halts execution directly before finalization/exit
+from src.config import get_settings
+from src.pipeline import PipelineRunner, PipelineStatus
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="loopgate",
+        description="Stateful research pipeline with human-in-the-loop approval.",
     )
-    
-    return compiled_app
+    subparsers = parser.add_subparsers(dest="command")
 
-async def main():
-    """
-    Local simulation thread to verify that our state machine pauses 
-    at the designated human validation checkpoint.
-    """
-    # Setup test validation configurations
-    target_config = {"configurable": {"thread_id": "dev_test_session_001"}}
-    initial_input = {"topic": "Arch Linux system telemetry automation workflows"}
-    
-    # Compile the active application graph instance
-    app = assemble_graph()
-    
-    print("\n🚀 [System Status] Launching loopgate compilation pipeline...")
-    
-    # Execute the graph asynchronously until it hits the interrupt checkpoint
-    async for event in app.astream(initial_input, config=target_config, stream_mode="values"):
-        if "messages" in event and event["messages"]:
-            print(f"📡 [Node Progress]: {event['messages'][-1]}")
-            
-    # Fetch current state details to confirm the graph successfully paused at the gate
-    current_state = await app.aget_state(config=target_config)
-    
-    print("\n🛑 [Gate Triggered] Graph state execution successfully suspended!")
-    print(f"📍 Next scheduled transition boundary: {current_state.next}")
-    print(f"📊 Approval State Variable Check: '{current_state.values.get('approval_status')}'")
-    print("\n📄 [Compiled Preview Digest Header]:")
-    digest_preview = current_state.values.get("compiled_digest", "")
-    print(digest_preview[:300] + "...\n[Remaining text held safely in checkpointer memory]")
+    run_parser = subparsers.add_parser("run", help="Run the pipeline from the terminal.")
+    run_parser.add_argument("--topic", "-t", required=True, help="Research topic.")
+    run_parser.add_argument("--thread-id", default=None, help="Checkpoint thread id.")
+    run_parser.add_argument(
+        "--decision",
+        choices=("approve", "reject"),
+        default=None,
+        help="Skip the interactive prompt and apply this decision.",
+    )
+
+    serve_parser = subparsers.add_parser("serve", help="Start the FastAPI gateway.")
+    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=8000)
+    serve_parser.add_argument("--reload", action="store_true")
+
+    return parser
+
+
+def _print_status(status: PipelineStatus) -> None:
+    print(f"\nThread: {status.thread_id}")
+    print(f"Status: {status.to_dict(include_digest=False)['status']}")
+    print(f"Approval: {status.approval_status}")
+    print(f"Next node(s): {list(status.next) or 'none'}")
+    error = status.values.get("error")
+    if error:
+        print(f"Error: {error}")
+
+
+async def _ask_for_decision() -> str:
+    while True:
+        try:
+            answer = await asyncio.to_thread(
+                input, "\nDecision [approve/reject]: "
+            )
+        except EOFError:
+            return "reject"
+        answer = answer.strip().lower()
+        if answer in ("approve", "approved", "reject", "rejected"):
+            return answer
+        print("Please type 'approve' or 'reject'.")
+
+
+async def _run(topic: str, thread_id: str | None, decision: str | None) -> int:
+    settings = get_settings()
+    missing = [
+        name
+        for name, value in (
+            ("TAVILY_API_KEY", settings.tavily_api_key),
+            ("OPENAI_API_KEY", settings.openai_api_key),
+        )
+        if not value
+    ]
+    if missing:
+        print(
+            "Configuration error: set " + ", ".join(missing) + " in your .env file.",
+            file=sys.stderr,
+        )
+        return 1
+
+    runner = PipelineRunner()
+    print(f"🚀 Starting research for: {topic}")
+    try:
+        status = await runner.start(topic, thread_id=thread_id)
+    except Exception as exc:
+        print(f"Pipeline failed to start: {exc}", file=sys.stderr)
+        return 1
+
+    _print_status(status)
+    if status.digest:
+        print("\n" + "─" * 72)
+        print(status.digest)
+        print("─" * 72)
+
+    if not status.is_pending:
+        return 0 if not status.values.get("error") else 1
+
+    print("\n🛑 Graph paused at the human review gate.")
+    choice = decision or await _ask_for_decision()
+    try:
+        status = await runner.resume(status.thread_id, choice)
+    except Exception as exc:
+        print(f"Failed to resume thread: {exc}", file=sys.stderr)
+        return 1
+
+    _print_status(status)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        try:
+            import uvicorn
+        except ImportError:
+            print("uvicorn is not installed.", file=sys.stderr)
+            return 1
+        uvicorn.run(
+            "src.api.main:app",
+            host=args.host,
+            port=args.port,
+            reload=args.reload,
+        )
+        return 0
+
+    if args.command == "run":
+        try:
+            return asyncio.run(_run(args.topic, args.thread_id, args.decision))
+        except KeyboardInterrupt:
+            print("\nCancelled.", file=sys.stderr)
+            return 130
+
+    parser.print_help()
+    return 1
+
 
 if __name__ == "__main__":
-    # Ensure mandatory API tokens are active before loading loops
-    if not os.environ.get("TAVILY_API_KEY") or not os.environ.get("OPENAI_API_KEY"):
-        print("❌ Configuration Error: Please populate TAVILY_API_KEY and OPENAI_API_KEY in your .env file.")
-    else:
-        asyncio.run(main())
-' > src/main.py
+    raise SystemExit(main())

@@ -1,15 +1,39 @@
-from typing import Annotated, Dict, Any, List
-from typing_extensions import TypedDict
-from langchain_core.messages import BaseMessage
+"""Shared state schema for the loopgate research graph."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal, TypedDict
+
+from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
-class GraphState(TypedDict):
+ApprovalStatus = Literal["pending", "approved", "rejected"]
+
+
+class GraphState(TypedDict, total=False):
+    """Runtime ledger that flows between loopgate graph nodes.
+
+    ``total=False`` is intentional: every node returns only the keys it changes,
+    and LangGraph merges those partial updates into the checkpointed state.
     """
-    Central state schema representing the runtime telemetry ledger for loopgate.
-    """
+
+    # Primary query submitted by the operator.
     topic: str
-    messages: Annotated[List[BaseMessage], add_messages]
-    raw_data: List[Dict[str, Any]]
-    extracted_metrics: Dict[str, Any]
+
+    # Conversation / execution log. ``add_messages`` appends instead of replacing.
+    messages: Annotated[list[AnyMessage], add_messages]
+
+    # Raw, unstructured results returned by the search provider.
+    raw_data: list[dict[str, Any]]
+
+    # Structured metadata derived from the research pass.
+    extracted_metrics: dict[str, Any]
+
+    # Model-generated Markdown digest awaiting human review.
     compiled_digest: str
-    approval_status: str
+
+    # Human-in-the-loop decision: pending -> approved | rejected.
+    approval_status: ApprovalStatus
+
+    # Last node-level failure, if any. Kept in state so callers can inspect it.
+    error: str | None

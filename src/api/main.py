@@ -1,84 +1,275 @@
-import os
-from fastapi import FastAPI, Request, BackgroundTasks
-from pydantic import BaseModel
-from typing import Dict, Any
+"""FastAPI gateway for starting runs and resuming them from Telegram."""
 
-app = FastAPI(
-    title="loopgate API Gateway",
-    description="Production webhook interface managing human-in-the-loop state interrupts for LangGraph."
+from __future__ import annotations
+
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, Literal
+from uuid import uuid4
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from src.config import Settings, get_settings
+from src.pipeline import (
+    PipelineNotFound,
+    PipelineNotAwaitingApproval,
+    PipelineRunner,
+    PipelineStatus,
 )
+from src.utils.telegram import TelegramClient
 
-class TelegramCallback(BaseModel):
+logger = logging.getLogger(__name__)
+
+_APPROVE_ALIASES = {"approve", "approved"}
+_REJECT_ALIASES = {"reject", "rejected"}
+
+
+class ResearchRequest(BaseModel):
+    topic: str = Field(min_length=3, max_length=500)
+    thread_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=48,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+
+
+@dataclass(slots=True)
+class WebhookAction:
+    action: Literal["approve", "reject"]
     thread_id: str
-    action: str  # "approve" or "reject"
-    payload: Dict[str, Any] = {}
+    callback_query_id: str | None = None
 
-@app.get("/health")
-async def health_check():
-    """
-    Standard microservice vitality check.
-    """
-    return {"status": "operational", "service": "loopgate-backend"}
 
-@app.post("/webhook/telegram")
-async def handle_telegram_callback(callback: TelegramCallback, background_tasks: BackgroundTasks):
-    """
-    Receives remote inline button actions from the Telegram webhook infrastructure.
-    Extracted thread identifiers are routed to resume execution states dynamically.
-    """
-    # TODO: Connect LangGraph compilation instance checkpointer here to resume threads
-    print(f"[Webhook Received] Thread ID: {callback.thread_id} Action: {callback.action}")
-    
-    if callback.action == "approve":
+def parse_webhook_update(update: dict[str, Any]) -> WebhookAction | None:
+    """Extract an approval action from a Telegram update or a dev payload."""
+    callback_query = update.get("callback_query")
+    if isinstance(callback_query, dict):
+        raw_data = str(callback_query.get("data") or "")
+        action, separator, thread_id = raw_data.partition(":")
+        if not separator or not thread_id:
+            return None
+        normalized = _normalize_action(action)
+        if normalized is None:
+            return None
+        callback_id = callback_query.get("id")
+        return WebhookAction(
+            action=normalized,
+            thread_id=thread_id,
+            callback_query_id=str(callback_id) if callback_id else None,
+        )
+
+    # Convenience payload for local testing / non-Telegram callers.
+    thread_id = update.get("thread_id")
+    normalized = _normalize_action(update.get("action"))
+    if not thread_id or normalized is None:
+        return None
+    return WebhookAction(action=normalized, thread_id=str(thread_id))
+
+
+def _normalize_action(value: Any) -> Literal["approve", "reject"] | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized in _APPROVE_ALIASES:
+        return "approve"
+    if normalized in _REJECT_ALIASES:
+        return "reject"
+    return None
+
+
+def _is_valid_secret(request: Request, settings: Settings) -> bool:
+    expected = settings.telegram_webhook_secret
+    if not expected:
+        return True
+    supplied = request.headers.get("x-telegram-bot-api-secret-token", "")
+    return secrets.compare_digest(supplied, expected)
+
+
+def create_app(
+    *,
+    runner: PipelineRunner | None = None,
+    telegram: TelegramClient | None = None,
+    settings: Settings | None = None,
+) -> FastAPI:
+    """Application factory so tests can inject fake collaborators."""
+    settings = settings or get_settings()
+    runner = runner or PipelineRunner()
+    telegram = telegram or TelegramClient.from_settings(settings)
+
+    if not settings.telegram_webhook_secret:
+        logger.warning(
+            "TELEGRAM_WEBHOOK_SECRET is not set; the webhook accepts unsigned calls."
+        )
+
+    async def _run_research(thread_id: str, topic: str) -> None:
+        try:
+            status = await runner.start(topic, thread_id=thread_id)
+        except Exception:
+            logger.exception("Research run failed for thread %s", thread_id)
+            return
+
+        if not status.is_pending:
+            logger.warning(
+                "Thread %s stopped before the review gate: %s",
+                thread_id,
+                status.values.get("error"),
+            )
+            return
+
+        delivered = await telegram.send_digest(
+            thread_id=thread_id,
+            topic=str(status.values.get("topic") or topic),
+            digest=status.digest,
+        )
+        if not delivered:
+            logger.warning("Digest for thread %s was not delivered to Telegram", thread_id)
+
+    async def _apply_decision(action: WebhookAction) -> dict[str, Any]:
+        try:
+            status = await runner.resume(action.thread_id, action.action)
+        except PipelineNotFound:
+            return {
+                "ok": True,
+                "handled": False,
+                "error": "unknown_thread",
+                "thread_id": action.thread_id,
+            }
+        except PipelineNotAwaitingApproval:
+            return {
+                "ok": True,
+                "handled": False,
+                "error": "not_awaiting_approval",
+                "thread_id": action.thread_id,
+            }
+        except Exception:
+            logger.exception("Failed to resume thread %s", action.thread_id)
+            return {
+                "ok": False,
+                "handled": False,
+                "error": "resume_failed",
+                "thread_id": action.thread_id,
+            }
+
         return {
-            "status": "resumed",
-            "message": f"Graph execution safely resumed for active thread: {callback.thread_id}"
+            "ok": True,
+            "handled": True,
+            "thread_id": action.thread_id,
+            "action": action.action,
+            "status": status.to_dict(include_digest=False, include_messages=False),
         }
-    return {
-        "status": "halted",
-        "message": f"Graph execution terminated for thread: {callback.thread_id} via operator intervention."
-    }
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        logger.info(
+            "loopgate API ready (telegram=%s, webhook_secret=%s)",
+            "enabled" if telegram.enabled else "disabled",
+            "set" if settings.telegram_webhook_secret else "unset",
+        )
+        yield
 
+    app = FastAPI(
+        title="loopgate API Gateway",
+        description=(
+            "Stateful research pipeline with a LangGraph interrupt gate and "
+            "Telegram webhook approvals."
+        ),
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.settings = settings
+    app.state.runner = runner
+    app.state.telegram = telegram
 
-echo 'import os
-from fastapi import FastAPI, Request, BackgroundTasks
-from pydantic import BaseModel
-from typing import Dict, Any
-
-app = FastAPI(
-    title="loopgate API Gateway",
-    description="Production webhook interface managing human-in-the-loop state interrupts for LangGraph."
-)
-
-class TelegramCallback(BaseModel):
-    thread_id: str
-    action: str  # "approve" or "reject"
-    payload: Dict[str, Any] = {}
-
-@app.get("/health")
-async def health_check():
-    """
-    Standard microservice vitality check.
-    """
-    return {"status": "operational", "service": "loopgate-backend"}
-
-@app.post("/webhook/telegram")
-async def handle_telegram_callback(callback: TelegramCallback, background_tasks: BackgroundTasks):
-    """
-    Receives remote inline button actions from the Telegram webhook infrastructure.
-    Extracted thread identifiers are routed to resume execution states dynamically.
-    """
-    # TODO: Connect LangGraph compilation instance checkpointer here to resume threads
-    print(f"[Webhook Received] Thread ID: {callback.thread_id} Action: {callback.action}")
-    
-    if callback.action == "approve":
+    @app.get("/")
+    async def root() -> dict[str, Any]:
         return {
-            "status": "resumed",
-            "message": f"Graph execution safely resumed for active thread: {callback.thread_id}"
+            "service": "loopgate",
+            "endpoints": ["/health", "/research", "/research/{thread_id}", "/webhook/telegram"],
         }
-    return {
-        "status": "halted",
-        "message": f"Graph execution terminated for thread: {callback.thread_id} via operator intervention."
-    }
-' > src/api/main.py
+
+    @app.get("/health")
+    async def health_check() -> dict[str, Any]:
+        return {
+            "status": "operational",
+            "service": "loopgate-backend",
+            "telegram_enabled": telegram.enabled,
+        }
+
+    @app.post("/research", status_code=202)
+    async def start_research(
+        payload: ResearchRequest, background_tasks: BackgroundTasks
+    ) -> dict[str, Any]:
+        thread_id = payload.thread_id or uuid4().hex
+        background_tasks.add_task(_run_research, thread_id, payload.topic)
+        return {
+            "thread_id": thread_id,
+            "status": "started",
+            "status_url": f"/research/{thread_id}",
+        }
+
+    @app.get("/research/{thread_id}")
+    async def get_research(
+        thread_id: str,
+        include_digest: bool = Query(default=True),
+        include_messages: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        try:
+            status = await runner.status(thread_id)
+        except PipelineNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return status.to_dict(
+            include_digest=include_digest,
+            include_messages=include_messages,
+        )
+
+    @app.post("/webhook/telegram")
+    async def handle_telegram_callback(request: Request) -> dict[str, Any]:
+        if not _is_valid_secret(request, settings):
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
+
+        try:
+            update = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+        if not isinstance(update, dict):
+            raise HTTPException(status_code=400, detail="Update must be a JSON object")
+
+        action = parse_webhook_update(update)
+        callback_query = update.get("callback_query")
+        is_telegram = isinstance(callback_query, dict)
+        callback_id = (
+            str(callback_query.get("id"))
+            if is_telegram and callback_query.get("id")
+            else None
+        )
+
+        if action is None:
+            if callback_id:
+                await telegram.answer_callback_query(
+                    callback_id, text="Unrecognized approval action."
+                )
+            return {"ok": True, "handled": False, "error": "unrecognized_action"}
+
+        result = await _apply_decision(action)
+
+        if callback_id:
+            decision = "Approved" if action.action == "approve" else "Rejected"
+            note = decision if result.get("handled") else "Thread is no longer awaiting review."
+            await telegram.answer_callback_query(callback_id, text=note)
+
+        if result.get("handled"):
+            decision = "✅ approved" if action.action == "approve" else "⛔ rejected"
+            await telegram.send_message(
+                f"loopgate thread {action.thread_id} was {decision} by an operator."
+            )
+
+        return result
+
+    return app
+
+
+app = create_app()

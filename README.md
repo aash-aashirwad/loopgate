@@ -1,0 +1,138 @@
+# loopgate
+
+A stateful multi-agent research pipeline built on [LangGraph](https://www.langchain.com/langgraph)
+that pauses at a human-in-the-loop checkpoint, waits for approval via Telegram, and resumes
+the graph from a persisted state.
+
+## Architecture
+
+```text
+START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_gate]
+                                                         │
+                                                    approve/reject
+                                                         │
+                                                       review_gate
+                                                         │
+                                                        finalize
+                                                         │
+                                                        END
+```
+
+- **State** – `GraphState` tracks the topic, messages, scraped results, compiled digest,
+  and `approval_status` (`pending` | `approved` | `rejected`).
+- **Checkpoints** – `MemorySaver` persists every step so a run can be resumed from a
+  Telegram webhook without re-running research. It is process-local; for multi-worker or
+  restart-safe deployments, swap in a persistent LangGraph checkpointer (for example the
+  SQLite or Postgres saver) in `PipelineRunner`.
+- **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
+  with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
+- **API** – FastAPI gateway exposes `POST /research` (background execution + optional
+  Telegram delivery), `GET /research/{thread_id}`, and `POST /webhook/telegram`
+  (validates `X-Telegram-Bot-Api-Secret-Token` when configured).
+- **CLI** – `python -m src.main run --topic "..."` runs interactively; `--decision approve`
+  is useful for scripted/testing flows.
+
+## Setup
+
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env
+# Add OPENAI_API_KEY, TAVILY_API_KEY, and optionally Telegram/Langfuse keys.
+```
+
+## Usage
+
+### CLI (local, with human prompt)
+
+```bash
+python -m src.main run -t "Arch Linux system telemetry automation workflows"
+```
+
+The CLI prints the digest in the terminal and pauses until you type `approve` or
+`reject` (or pass `--decision approve`). Telegram delivery is handled by the API path.
+
+### FastAPI server
+
+```bash
+python -m src.main serve --host 127.0.0.1 --port 8000
+# or: uvicorn src.api.main:app --reload
+```
+
+Start a run:
+
+```bash
+curl -X POST http://localhost:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "LangGraph human-in-the-loop patterns"}'
+```
+
+Check status / digest:
+
+```bash
+curl http://localhost:8000/research/<thread_id>
+```
+
+Resume from Telegram or a test webhook:
+
+```bash
+curl -X POST http://localhost:8000/webhook/telegram \
+  -H "Content-Type: application/json" \
+  -H "X-Telegram-Bot-Api-Secret-Token: $TELEGRAM_WEBHOOK_SECRET" \
+  -d '{"callback_query":{"id":"cq_1","data":"approve:<thread_id>"}}'
+```
+
+You can also POST `{"thread_id": "...", "action": "approve"}` for local testing.
+
+### Telegram webhook registration
+
+```bash
+curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/setWebhook" \
+  -d "url=https://your-host/webhook/telegram" \
+  -d "secret_token=$TELEGRAM_WEBHOOK_SECRET"
+```
+
+Telegram delivers `callback_data` as `approve:<thread_id>` or `reject:<thread_id>`.
+Thread ids are limited to 48 characters so callback data stays under Telegram's
+64-byte limit.
+
+## Testing
+
+```bash
+python -m unittest discover -s tests -v
+# or, if you installed the dev extra:
+pytest -q
+```
+
+Tests cover the graph interrupt/resume flow, the webhook parser, and the CLI config
+guardrails without making live API calls.
+
+## Environment variables
+
+See [`.env.example`](.env.example) for the full list:
+
+| Variable | Purpose |
+| --- | --- |
+| `OPENAI_API_KEY` | OpenAI key for digest synthesis |
+| `OPENAI_MODEL` | Model name (default `gpt-4o-mini`) |
+| `TAVILY_API_KEY` | Tavily key for web research |
+| `TELEGRAM_BOT_TOKEN` | Bot that delivers approval prompts |
+| `TELEGRAM_CHAT_ID` | Chat that receives digests |
+| `TELEGRAM_WEBHOOK_SECRET` | Shared secret checked on every webhook call |
+| `LANGFUSE_*` | Reserved for optional observability wiring |
+
+## Layout
+
+```text
+src/
+  api/main.py         FastAPI app factory + webhook validation
+  graph/state.py      GraphState TypedDict
+  graph/nodes.py      research / compiler / review / finalize nodes
+  graph/graph.py      compiled LangGraph with the review interrupt
+  pipeline.py         PipelineRunner: start, resume, status
+  utils/telegram.py   Telegram Bot API client
+  config.py           env-backed Settings
+  main.py             CLI (run / serve)
+tests/                unit + integration tests with fakes
+```

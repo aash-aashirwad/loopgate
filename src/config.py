@@ -1,0 +1,70 @@
+"""Environment-backed configuration for loopgate."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+
+from dotenv import load_dotenv
+
+# Load .env once at import time. Real environment variables still win because
+# python-dotenv does not override existing values by default.
+load_dotenv()
+
+_PLACEHOLDER_PREFIXES = ("your_", "changeme", "replace_me")
+
+
+def _clean(value: str | None) -> str | None:
+    """Treat empty strings and template placeholders as "not configured"."""
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    lowered = value.lower()
+    if any(lowered.startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES):
+        return None
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Typed view over loopgate's environment variables."""
+
+    openai_api_key: str | None = None
+    openai_model: str = "gpt-4o-mini"
+    tavily_api_key: str | None = None
+
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_webhook_secret: str | None = None
+
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+
+    @property
+    def telegram_enabled(self) -> bool:
+        """True when the bot can actually deliver approval prompts."""
+        return bool(self.telegram_bot_token and self.telegram_chat_id)
+
+
+def _load_settings() -> Settings:
+    return Settings(
+        openai_api_key=_clean(os.getenv("OPENAI_API_KEY")),
+        openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        tavily_api_key=_clean(os.getenv("TAVILY_API_KEY")),
+        telegram_bot_token=_clean(os.getenv("TELEGRAM_BOT_TOKEN")),
+        telegram_chat_id=_clean(os.getenv("TELEGRAM_CHAT_ID")),
+        telegram_webhook_secret=_clean(os.getenv("TELEGRAM_WEBHOOK_SECRET")),
+        langfuse_public_key=_clean(os.getenv("LANGFUSE_PUBLIC_KEY")),
+        langfuse_secret_key=_clean(os.getenv("LANGFUSE_SECRET_KEY")),
+        langfuse_host=os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com"),
+    )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached process settings. Call ``get_settings.cache_clear()`` in tests."""
+    return _load_settings()

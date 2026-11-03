@@ -1,119 +1,178 @@
-cat << 'EOF' > src/graph/nodes.py
-import os
-from typing import Dict, Any
-from tavily import TavilyClient
-from src.graph.state import GraphState
+"""LangGraph nodes for the loopgate research pipeline."""
 
-async def research_node(state: GraphState) -> Dict[str, Any]:
-    """
-    Asynchronous node that connects to Tavily to scrape web data 
-    and pull raw context for the target topic.
-    """
-    topic = state.get("topic")
-    if not topic:
-        return {"messages": ["System Error: No research topic provided."]}
-    
-    # Initialize the client (API key pulled automatically from your environment)
-    tavily_client = TavilyClient(api_key=os.environ.get("TAVILY_API_KEY"))
-    
-    try:
-        # Run a search query focusing on technical context and recent data
-        search_result = tavily_client.search(
-            query=f"latest news metrics trends updates on {topic}",
-            search_depth="advanced",
-            max_results=5
-        )
-        
-        raw_results = search_result.get("results", [])
-        
-        # Return updates to the state ledger
-        return {
-            "raw_data": raw_results,
-            "approval_status": "pending",
-            "messages": [f"Research node successfully crawled {len(raw_results)} sources for topic: '{topic}'."]
-        }
-        
-    except Exception as e:
-        return {
-            "messages": [f"Failure in research node execution: {str(e)}"]
-        }
-EOF
+from __future__ import annotations
 
-' > src/graph/nodes.py
-echo 'import os
-from typing import Dict, Any
-from tavily import TavilyClient
+import asyncio
+import logging
+from typing import Any
+
+from langchain_core.messages import AIMessage
 from langchain_openai import ChatOpenAI
-from langchain_core.messages import HumanMessage
+from tavily import TavilyClient
+
+from src.config import get_settings
 from src.graph.state import GraphState
 
-async def research_node(state: GraphState) -> Dict[str, Any]:
-    """
-    Asynchronous node that connects to Tavily to scrape web data.
-    """
-    topic = state.get("topic")
+logger = logging.getLogger(__name__)
+
+# Keep prompts bounded so a single huge page cannot blow the context window.
+_MAX_SOURCE_CHARS = 4_000
+
+
+def _message(text: str) -> dict[str, list[AIMessage]]:
+    return {"messages": [AIMessage(content=text)]}
+
+
+async def research_node(state: GraphState) -> dict[str, Any]:
+    """Search the web for the requested topic and store the raw results."""
+    topic = (state.get("topic") or "").strip()
     if not topic:
-        return {"messages": ["System Error: No research topic provided."]}
-    
-    tavily_client = TavilyClient(api_key=os.environ.get("TAVILY_API_KEY"))
-    
-    try:
-        search_result = tavily_client.search(
+        return {
+            "error": "No research topic was provided.",
+            "approval_status": "pending",
+            **_message("Research node aborted: no topic supplied."),
+        }
+
+    settings = get_settings()
+    if not settings.tavily_api_key:
+        return {
+            "error": "TAVILY_API_KEY is not configured.",
+            "approval_status": "pending",
+            **_message("Research node aborted: TAVILY_API_KEY is not configured."),
+        }
+
+    client = TavilyClient(api_key=settings.tavily_api_key)
+
+    def _search() -> dict[str, Any]:
+        return client.search(
             query=f"latest news metrics trends updates on {topic}",
             search_depth="advanced",
-            max_results=5
+            max_results=5,
         )
-        raw_results = search_result.get("results", [])
+
+    try:
+        # Tavily's client is synchronous; keep the event loop responsive.
+        search_result = await asyncio.to_thread(_search)
+        raw_results = search_result.get("results", []) or []
         return {
             "raw_data": raw_results,
             "approval_status": "pending",
-            "messages": [f"Research node successfully crawled {len(raw_results)} sources for topic: '\''{topic}'\''."]
+            "error": None,
+            **_message(
+                f"Research node collected {len(raw_results)} sources for '{topic}'."
+            ),
         }
-    except Exception as e:
-        return {"messages": [f"Failure in research node execution: {str(e)}"]}
+    except Exception as exc:  # pragma: no cover - depends on external service
+        logger.exception("Research search failed")
+        return {
+            "error": f"Research search failed: {exc}",
+            "approval_status": "pending",
+            **_message(f"Research node failed: {exc}"),
+        }
 
-async def digest_compiler_node(state: GraphState) -> Dict[str, Any]:
-    """
-    Takes raw scraped telemetry data and uses an LLM to synthesize 
-    a clean, structured weekly research digest template.
-    """
-    raw_data = state.get("raw_data", [])
-    topic = state.get("topic", "General Research")
-    
+
+def _format_sources(raw_data: list[dict[str, Any]]) -> str:
+    sections: list[str] = []
+    for index, item in enumerate(raw_data, start=1):
+        content = str(item.get("content") or "")[:_MAX_SOURCE_CHARS]
+        sections.append(
+            f"\n[{index}] Source: {item.get('title') or 'Untitled'}"
+            f"\nURL: {item.get('url') or 'n/a'}"
+            f"\nContent: {content}\n---"
+        )
+    return "".join(sections)
+
+
+async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
+    """Synthesize scraped sources into a Markdown digest for human review."""
+    raw_data = state.get("raw_data") or []
+    topic = state.get("topic") or "General Research"
+
     if not raw_data:
-        return {"compiled_digest": "No data available to compile.", "messages": ["Digest Node: Input data empty."]}
-    
-    # 1. Format the raw search entries for the LLM context window
-    context_str = ""
-    for idx, item in enumerate(raw_data):
-        context_str += f"\n[{idx+1}] Source: {item.get('title')}\nURL: {item.get('url')}\nContent: {item.get('content')}\n---"
-        
-    # 2. Build the engineering prompt
-    prompt = f"""You are an advanced intelligence synthesis engine for the project 'loopgate'.
-Your task is to compile a highly precise weekly research digest on the topic: '{topic}'.
+        return {
+            "compiled_digest": "",
+            "error": "No research data available to compile.",
+            **_message("Digest compiler skipped: no research data available."),
+        }
 
-Using the provided raw telemetry sources below, extract key quantitative metrics, isolate major technical updates, and format the output into clean, professional Markdown suitable for an executive email briefing.
+    settings = get_settings()
+    if not settings.openai_api_key:
+        return {
+            "error": "OPENAI_API_KEY is not configured.",
+            **_message("Digest compiler aborted: OPENAI_API_KEY is not configured."),
+        }
+
+    prompt = f"""You are an advanced intelligence synthesis engine for the project 'loopgate'.
+Your task is to compile a precise weekly research digest on the topic: '{topic}'.
+
+Using the telemetry sources below, extract key quantitative metrics, isolate major
+technical updates, and format the output as clean, professional Markdown suitable
+for an executive email briefing.
 
 CRITICAL INSTRUCTIONS:
 - Base all claims strictly on the source text.
-- Do not make up or hallucinate any numbers or indicators.
-- Structure it with headers: ### Technical Telemetry, ### Core Narrative, ### Extracted Key Metrics.
+- Do not invent numbers, dates, or indicators.
+- Use exactly these headers: ### Technical Telemetry, ### Core Narrative,
+  ### Extracted Key Metrics.
+- Cite sources inline as [1], [2], ... matching the source numbers below.
 
 Raw Data Telemetry:
-{context_str}
+{_format_sources(raw_data)}
 """
 
     try:
-        # Initialize standard ChatOpenAI (pulls OPENAI_API_KEY automatically from environment)
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.2)
-        
-        # Invoke the model asynchronously
-        response = await llm.ainvoke([HumanMessage(content=prompt)])
-        
+        llm = ChatOpenAI(
+            model=settings.openai_model,
+            temperature=0.2,
+            api_key=settings.openai_api_key,
+        )
+        response = await llm.ainvoke(prompt)
+        content = response.content
+        if not isinstance(content, str):
+            content = str(content)
+
         return {
-            "compiled_digest": response.content,
-            "messages": ["Digest compiler node successfully synthesized raw telemetry into Markdown format."]
+            "compiled_digest": content,
+            "extracted_metrics": {"source_count": len(raw_data)},
+            "error": None,
+            **_message("Digest compiler synthesized the research into Markdown."),
         }
-    except Exception as e:
-        return {"messages": [f"Failure in digest compiler node execution: {str(e)}"]}
-' > src/graph/nodes.py
+    except Exception as exc:  # pragma: no cover - depends on external service
+        logger.exception("Digest compilation failed")
+        return {
+            "error": f"Digest compilation failed: {exc}",
+            **_message(f"Digest compiler failed: {exc}"),
+        }
+
+
+async def review_gate_node(state: GraphState) -> dict[str, Any]:
+    """Run after the interrupt; records which human decision was applied."""
+    status = state.get("approval_status", "pending")
+    if status not in ("approved", "rejected"):
+        status = "pending"
+
+    labels = {
+        "approved": "Human operator approved the digest.",
+        "rejected": "Human operator rejected the digest.",
+        "pending": "Review gate resumed without an approval decision.",
+    }
+    return {
+        "approval_status": status,
+        **_message(labels[status]),
+    }
+
+
+async def finalize_node(state: GraphState) -> dict[str, Any]:
+    """Terminal node that records the outcome of the human review."""
+    if state.get("approval_status") == "approved":
+        text = "Digest approved. loopgate run completed successfully."
+    else:
+        text = "Digest rejected. loopgate run closed without publishing."
+    return _message(text)
+
+
+def route_after_review(state: GraphState) -> str:
+    """Send decided runs to finalize; anything else exits the graph."""
+    if state.get("approval_status") in ("approved", "rejected"):
+        return "finalize"
+    return "end"

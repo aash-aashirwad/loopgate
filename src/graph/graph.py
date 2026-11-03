@@ -1,0 +1,61 @@
+"""Graph assembly for the loopgate human-in-the-loop pipeline."""
+
+from __future__ import annotations
+
+from typing import Final
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+
+from src.graph.nodes import (
+    digest_compiler_node,
+    finalize_node,
+    research_node,
+    review_gate_node,
+    route_after_review,
+)
+from src.graph.state import GraphState
+
+REVIEW_NODE: Final = "review_gate"
+DEFAULT_INTERRUPT_BEFORE: Final[tuple[str, ...]] = (REVIEW_NODE,)
+
+
+def build_graph(checkpointer: MemorySaver | None = None, *, interrupt_before=None):
+    """Compile the research graph with a checkpointed review gate.
+
+    Execution order::
+
+        START -> researcher -> compiler -> [INTERRUPT] review_gate -> finalize -> END
+
+    The graph halts *before* ``review_gate``. A caller can inspect the compiled
+    digest, persist a decision with ``aupdate_state``, then resume with
+    ``ainvoke(None, config=...)``.
+    """
+    workflow = StateGraph(GraphState)
+
+    workflow.add_node("researcher", research_node)
+    workflow.add_node("compiler", digest_compiler_node)
+    workflow.add_node(REVIEW_NODE, review_gate_node)
+    workflow.add_node("finalize", finalize_node)
+
+    workflow.add_edge(START, "researcher")
+    workflow.add_edge("researcher", "compiler")
+    workflow.add_edge("compiler", REVIEW_NODE)
+    workflow.add_conditional_edges(
+        REVIEW_NODE,
+        route_after_review,
+        {"finalize": "finalize", "end": END},
+    )
+    workflow.add_edge("finalize", END)
+
+    if interrupt_before is None:
+        interrupt_before = DEFAULT_INTERRUPT_BEFORE
+
+    return workflow.compile(
+        checkpointer=checkpointer or MemorySaver(),
+        interrupt_before=list(interrupt_before),
+    )
+
+
+# Backwards-compatible name used by the original scaffold.
+assemble_graph = build_graph
