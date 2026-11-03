@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -83,6 +84,55 @@ def _format_sources(raw_data: list[dict[str, Any]]) -> str:
     return "".join(sections)
 
 
+def _compile_from_sources(topic: str, raw_data: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a digest directly from retrieved snippets, with no language model.
+
+    Strictly source-backed: every cited statement is a verbatim first sentence
+    from the stored snippet, so nothing is synthesized or hallucinated.
+    """
+    sources: list[tuple[int, str, str, str]] = []
+    for index, item in enumerate(raw_data, start=1):
+        title = str(item.get("title") or f"Untitled source {index}")
+        url = str(item.get("url") or "n/a")
+        content = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        sources.append((index, title, url, content[:600]))
+
+    telemetry_lines = "\n".join(
+        f"- **[{idx}] {title}** — {url}\n  {content}"
+        for idx, title, url, content in sources
+    )
+    narrative = " ".join(
+        f"[{idx}] \"{content.split('. ')[0]}\""
+        for idx, _title, _url, content in sources[:4]
+        if content
+    )
+    metrics = "\n".join(
+        [
+            f"- Retrieved sources: {len(raw_data)}",
+            f"- Topic: {topic}",
+            "- Synthesis mode: no-LLM fallback (no language model was invoked)",
+        ]
+    )
+
+    digest = (
+        f"# Digest (no-LLM fallback) — {topic}\n\n"
+        "> Compiled directly from the retrieved sources because "
+        "OPENAI_API_KEY is not configured; no model-generated text below.\n\n"
+        "### Technical Telemetry\n"
+        f"{telemetry_lines}\n\n"
+        "### Core Narrative\n"
+        f"{narrative or 'No source sentences available.'}\n\n"
+        "### Extracted Key Metrics\n"
+        f"{metrics}"
+    )
+    return {
+        "compiled_digest": digest,
+        "extracted_metrics": {"source_count": len(raw_data), "llm_synthesis": False},
+        "error": None,
+        **_message("Digest compiler used the no-LLM fallback (source-quoting only)."),
+    }
+
+
 async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
     """Synthesize scraped sources into a Markdown digest for human review."""
     raw_data = state.get("raw_data") or []
@@ -97,10 +147,7 @@ async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
 
     settings = get_settings()
     if not settings.openai_api_key:
-        return {
-            "error": "OPENAI_API_KEY is not configured.",
-            **_message("Digest compiler aborted: OPENAI_API_KEY is not configured."),
-        }
+        return _compile_from_sources(topic, raw_data)
 
     prompt = f"""You are an advanced intelligence synthesis engine for the project 'loopgate'.
 Your task is to compile a precise weekly research digest on the topic: '{topic}'.

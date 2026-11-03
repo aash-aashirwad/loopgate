@@ -53,6 +53,10 @@ python -m src.main run -t "Arch Linux system telemetry automation workflows"
 The CLI prints the digest in the terminal and pauses until you type `approve` or
 `reject` (or pass `--decision approve`). Telegram delivery is handled by the API path.
 
+If `OPENAI_API_KEY` is not set (or commented out in `.env`), the compiler skips the
+LLM entirely and assembles the digest strictly from the crawled sources — no
+hallucinated content, run completes as usual.
+
 ### FastAPI server
 
 ```bash

@@ -99,6 +99,27 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         messages = [message.content for message in resumed.values["messages"]]
         self.assertTrue(any("rejected" in message.lower() for message in messages))
 
+    async def test_fallback_digest_without_openai_key(self) -> None:
+        with patch(
+            "src.graph.nodes.get_settings",
+            return_value=SimpleNamespace(
+                tavily_api_key="test-tavily-key",
+                openai_api_key=None,
+                openai_model="gpt-4o-mini",
+            ),
+        ), patch(
+            "src.graph.nodes.ChatOpenAI",
+            side_effect=AssertionError("LLM must not be constructed in fallback mode"),
+        ):
+            runner = PipelineRunner()
+            status = await runner.start("telemetry trends")
+
+        self.assertTrue(status.is_pending)
+        self.assertEqual(status.values["error"], None)
+        self.assertIn("### Technical Telemetry", status.digest)
+        self.assertIn("[1]", status.digest)
+        self.assertFalse(status.values["extracted_metrics"]["llm_synthesis"])
+
     async def test_unknown_thread_raises(self) -> None:
         runner = PipelineRunner()
         with self.assertRaises(PipelineNotFound):
