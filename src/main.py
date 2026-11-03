@@ -63,10 +63,7 @@ async def _run(topic: str, thread_id: str | None, decision: str | None) -> int:
     settings = get_settings()
     missing = [
         name
-        for name, value in (
-            ("TAVILY_API_KEY", settings.tavily_api_key),
-            ("OPENAI_API_KEY", settings.openai_api_key),
-        )
+        for name, value in (("TAVILY_API_KEY", settings.tavily_api_key),)
         if not value
     ]
     if missing:
@@ -75,8 +72,22 @@ async def _run(topic: str, thread_id: str | None, decision: str | None) -> int:
             file=sys.stderr,
         )
         return 1
+    if not settings.openai_api_key:
+        print(
+            "ℹ OPENAI_API_KEY not set -- digest will use the no-LLM fallback.",
+            file=sys.stderr,
+        )
 
     runner = PipelineRunner()
+    try:
+        return await _pipeline_session(runner, topic, thread_id, decision)
+    finally:
+        await runner.aclose()
+
+
+async def _pipeline_session(
+    runner: PipelineRunner, topic: str, thread_id: str | None, decision: str | None
+) -> int:
     print(f"🚀 Starting research for: {topic}")
     try:
         status = await runner.start(topic, thread_id=thread_id)

@@ -20,10 +20,9 @@ START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_ga
 
 - **State** – `GraphState` tracks the topic, messages, scraped results, compiled digest,
   and `approval_status` (`pending` | `approved` | `rejected`).
-- **Checkpoints** – `MemorySaver` persists every step so a run can be resumed from a
-  Telegram webhook without re-running research. It is process-local; for multi-worker or
-  restart-safe deployments, swap in a persistent LangGraph checkpointer (for example the
-  SQLite or Postgres saver) in `PipelineRunner`.
+- **Checkpoints** – in-process `MemorySaver` by default; set `LOOPGATE_CHECKPOINT_DB`
+  to a SQLite file path and every `PipelineRunner` (CLI and API) uses a durable
+  `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`).
 - **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
   with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
@@ -124,6 +123,7 @@ See [`.env.example`](.env.example) for the full list:
 | `TELEGRAM_BOT_TOKEN` | Bot that delivers approval prompts |
 | `TELEGRAM_CHAT_ID` | Chat that receives digests |
 | `TELEGRAM_WEBHOOK_SECRET` | Shared secret checked on every webhook call |
+| `LOOPGATE_CHECKPOINT_DB` | Optional SQLite path for durable checkpoints (extras required) |
 | `LANGFUSE_*` | Reserved for optional observability wiring |
 
 ## Layout

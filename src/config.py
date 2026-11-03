@@ -44,6 +44,9 @@ class Settings:
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
 
+    # Optional SQLite file path for durable, restart-safe checkpoints.
+    checkpoint_db: str | None = None
+
     @property
     def telegram_enabled(self) -> bool:
         """True when the bot can actually deliver approval prompts."""
@@ -61,6 +64,7 @@ def _load_settings() -> Settings:
         langfuse_public_key=_clean(os.getenv("LANGFUSE_PUBLIC_KEY")),
         langfuse_secret_key=_clean(os.getenv("LANGFUSE_SECRET_KEY")),
         langfuse_host=os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com"),
+        checkpoint_db=_clean(os.getenv("LOOPGATE_CHECKPOINT_DB")),
     )
 
 

@@ -97,7 +97,6 @@ def create_app(
 ) -> FastAPI:
     """Application factory so tests can inject fake collaborators."""
     settings = settings or get_settings()
-    runner = runner or PipelineRunner()
     telegram = telegram or TelegramClient.from_settings(settings)
 
     if not settings.telegram_webhook_secret:
@@ -107,7 +106,7 @@ def create_app(
 
     async def _run_research(thread_id: str, topic: str) -> None:
         try:
-            status = await runner.start(topic, thread_id=thread_id)
+            status = await app.state.runner.start(topic, thread_id=thread_id)
         except Exception:
             logger.exception("Research run failed for thread %s", thread_id)
             return
@@ -130,7 +129,7 @@ def create_app(
 
     async def _apply_decision(action: WebhookAction) -> dict[str, Any]:
         try:
-            status = await runner.resume(action.thread_id, action.action)
+            status = await app.state.runner.resume(action.thread_id, action.action)
         except PipelineNotFound:
             return {
                 "ok": True,
@@ -164,12 +163,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # Built here, inside a running loop, so LOOPGATE_CHECKPOINT_DB can select
+        # the durable AsyncSqliteSaver (which requires an event loop at init).
+        built_here = app.state.runner is None
+        if built_here:
+            app.state.runner = PipelineRunner()
         logger.info(
-            "loopgate API ready (telegram=%s, webhook_secret=%s)",
+            "loopgate API ready (telegram=%s, webhook_secret=%s, checkpoints=%s)",
             "enabled" if telegram.enabled else "disabled",
             "set" if settings.telegram_webhook_secret else "unset",
+            settings.checkpoint_db or "in-memory",
         )
         yield
+        if built_here:
+            await app.state.runner.aclose()
 
     app = FastAPI(
         title="loopgate API Gateway",

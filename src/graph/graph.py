@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
@@ -20,7 +21,9 @@ REVIEW_NODE: Final = "review_gate"
 DEFAULT_INTERRUPT_BEFORE: Final[tuple[str, ...]] = (REVIEW_NODE,)
 
 
-def build_graph(checkpointer: MemorySaver | None = None, *, interrupt_before=None):
+def build_graph(
+    checkpointer: BaseCheckpointSaver | None = None, *, interrupt_before=None
+):
     """Compile the research graph with a checkpointed review gate.
 
     Execution order::

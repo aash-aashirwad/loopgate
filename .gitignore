@@ -13,6 +13,7 @@ dist/
 # Virtual environments
 venv/
 .venv/
+data/
 
 # Tooling
 .pytest_cache/

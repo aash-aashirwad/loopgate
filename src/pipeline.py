@@ -9,8 +9,9 @@ from typing import Any
 from uuid import uuid4
 
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
 
+from src.checkpointing import build_checkpointer
 from src.graph.graph import build_graph
 from src.graph.state import GraphState
 
@@ -97,10 +98,10 @@ class PipelineRunner:
     def __init__(
         self,
         *,
-        checkpointer: MemorySaver | None = None,
+        checkpointer: BaseCheckpointSaver | None = None,
         graph: Any | None = None,
     ) -> None:
-        self.checkpointer = checkpointer or MemorySaver()
+        self.checkpointer = checkpointer or build_checkpointer()
         self.graph = graph or build_graph(self.checkpointer)
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -110,6 +111,20 @@ class PipelineRunner:
 
     def _lock(self, thread_id: str) -> asyncio.Lock:
         return self._locks.setdefault(thread_id, asyncio.Lock())
+
+    async def aclose(self) -> None:
+        """Release the checkpointer's connection, if it owns one.
+
+        aiosqlite runs a non-daemon helper thread, so forgetting to close the
+        durable checkpointer keeps the process alive at exit.
+        """
+        conn = getattr(self.checkpointer, "conn", None)
+        if conn is not None:
+            try:
+                await conn.close()
+                logger.debug("Checkpointer connection closed")
+            except Exception:
+                logger.debug("Checkpointer close skipped", exc_info=True)
 
     async def _drain(self, input_state: GraphState | None, thread_id: str) -> None:
         async for _ in self.graph.astream(
