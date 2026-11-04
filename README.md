@@ -22,7 +22,8 @@ START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_ga
   and `approval_status` (`pending` | `approved` | `rejected`).
 - **Checkpoints** – in-process `MemorySaver` by default; set `LOOPGATE_CHECKPOINT_DB`
   to a SQLite file path and every `PipelineRunner` (CLI and API) uses a durable
-  `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`).
+  `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`;
+  the parent directory is created automatically).
 - **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
   with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional

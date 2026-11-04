@@ -106,6 +106,19 @@ class CheckpointerFactoryTests(unittest.TestCase):
 class SqliteRestartSafetyTests(unittest.IsolatedAsyncioTestCase):
     """A paused thread must resume on a *fresh* runner over the same file."""
 
+    async def test_missing_parent_directory_is_created(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nested_path = str(Path(tmp) / "does" / "not" / "exist" / "yet.sqlite")
+            saver = build_checkpointer(Settings(checkpoint_db=nested_path))
+            self.assertIsInstance(saver, AsyncSqliteSaver)
+            # aiosqlite opens the database lazily; awaiting the connection on
+            # its own thread is the saver's own _ensure_connected idiom. Force
+            # the open so SQLite materializes the file before teardown.
+            await saver.conn
+            await saver.conn.execute("SELECT 1")
+            await saver.conn.close()
+            self.assertTrue(Path(nested_path).exists())
+
     async def test_paused_thread_survives_new_runner(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = Settings(checkpoint_db=str(Path(tmp) / "checks.sqlite"))

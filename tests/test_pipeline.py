@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from src.config import get_settings
 from src.pipeline import (
     PipelineNotAwaitingApproval,
     PipelineNotFound,
@@ -55,6 +57,11 @@ _SETTINGS = SimpleNamespace(
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
+        # Default PipelineRunner must stay on the in-memory checkpointer in
+        # tests, even when the developer's .env configures a durable one.
+        self._env_patch = patch.dict(os.environ, {"LOOPGATE_CHECKPOINT_DB": ""})
+        self._env_patch.start()
+        get_settings.cache_clear()
         self._patches = [
             patch("src.graph.nodes.get_settings", return_value=_SETTINGS),
             patch("src.graph.nodes.TavilyClient", _FakeTavilyClient),
@@ -64,6 +71,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             active.start()
 
     def tearDown(self) -> None:
+        self._env_patch.stop()
+        get_settings.cache_clear()
         for active in reversed(self._patches):
             active.stop()
 
