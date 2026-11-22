@@ -32,19 +32,28 @@ START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_ga
   visibly labeled source-backed fallback that still reaches review. Provider exception
   details remain in server logs rather than public status payloads.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
-  Telegram delivery), `GET /research/{thread_id}`, and `POST /webhook/telegram`
-  (validates `X-Telegram-Bot-Api-Secret-Token` when configured).
-- **CLI** – `python -m src.main run --topic "..."` runs interactively; `--decision approve`
+  Telegram delivery), `GET /research/{thread_id}`, `GET /health/ready`, and
+  `POST /webhook/telegram`. `LOOPGATE_API_KEY` protects research/status with `X-API-Key`;
+  Telegram webhooks validate their secret and configured chat.
+- **CLI** – `run`, `status`, and `resume` share the same checkpointed runner. `--decision approve`
   is useful for scripted/testing flows.
 
 ## Setup
 
+Python 3.11 or newer is required.
+
 ```bash
 python -m venv venv
 source venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,sqlite-checkpointer]"
 cp .env.example .env
-# Add OPENAI_API_KEY, TAVILY_API_KEY, and optionally Telegram/Langfuse keys.
+# Add TAVILY_API_KEY and optionally OpenAI, API-security, and Telegram keys.
+```
+
+For a runtime installation using the verified dependency versions:
+
+```bash
+pip install -c constraints.txt ".[sqlite-checkpointer]"
 ```
 
 ## Usage
@@ -57,6 +66,13 @@ python -m src.main run -t "Arch Linux system telemetry automation workflows"
 
 The CLI prints the digest in the terminal and pauses until you type `approve` or
 `reject` (or pass `--decision approve`). Telegram delivery is handled by the API path.
+With `LOOPGATE_CHECKPOINT_DB` configured, inspect or resume a run after restarting:
+
+```bash
+loopgate status <thread_id>
+loopgate resume <thread_id> --decision approve
+loopgate resume <thread_id> --decision reject
+```
 
 If `OPENAI_API_KEY` is not set (or commented out in `.env`), the compiler skips the
 LLM entirely and assembles the digest from bounded source excerpts. The same fallback
@@ -75,21 +91,34 @@ python -m src.main serve --host 127.0.0.1 --port 8000
 # or: uvicorn src.api.main:app --reload
 ```
 
+`/health` is a liveness check. `/health/ready` returns HTTP 503 until `TAVILY_API_KEY`
+is configured; research submissions are also rejected with 503 in that state.
+
+For production, set `LOOPGATE_ENV=production`, `LOOPGATE_API_KEY`, and
+`TELEGRAM_WEBHOOK_SECRET`. Startup fails if either secret is missing, and unsigned
+non-Telegram approval payloads are disabled. Use one Uvicorn worker with a persistent
+SQLite path. Accepted submissions, per-thread locks, and in-memory checkpoints are
+process-local; SQLite does not make multiple workers safe or queue accepted work
+across restarts. Deploy behind HTTPS with appropriate database backups and permissions.
+
 Start a run:
 
 ```bash
 curl -X POST http://localhost:8000/research \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: $LOOPGATE_API_KEY" \
   -d '{"topic": "LangGraph human-in-the-loop patterns"}'
 ```
 
 Topics are trimmed before execution. Thread IDs are create-only: submitting an existing
-ID returns HTTP 409 instead of rerunning research or replacing its review state.
+or currently accepted ID returns HTTP 409 instead of rerunning research or replacing its
+review state. Immediate polls return `running` before the first checkpoint; failures
+before checkpoint creation remain visible as `failed` in the running process.
 
 Check status / digest:
 
 ```bash
-curl http://localhost:8000/research/<thread_id>
+curl -H "X-API-Key: $LOOPGATE_API_KEY" http://localhost:8000/research/<thread_id>
 ```
 
 Failed or empty runs do not produce Telegram approval prompts. Only a run paused at
@@ -103,10 +132,11 @@ Resume from Telegram or a test webhook:
 curl -X POST http://localhost:8000/webhook/telegram \
   -H "Content-Type: application/json" \
   -H "X-Telegram-Bot-Api-Secret-Token: $TELEGRAM_WEBHOOK_SECRET" \
-  -d '{"callback_query":{"id":"cq_1","data":"approve:<thread_id>"}}'
+  -d '{"callback_query":{"id":"cq_1","data":"approve:<thread_id>","message":{"chat":{"id":<telegram_chat_id>}}}}'
 ```
 
-You can also POST `{"thread_id": "...", "action": "approve"}` for local testing.
+In development, you can also POST `{"thread_id": "...", "action": "approve"}` for local
+testing. Real callbacks must originate from the configured `TELEGRAM_CHAT_ID` when set.
 Duplicate or already-decided callbacks remain harmless; transient resume failures return
 HTTP 503 so Telegram can retry instead of acknowledging a decision that was not applied.
 
@@ -130,10 +160,20 @@ python -m unittest discover -s tests -v
 pytest -q
 ```
 
-Tests cover graph interrupt/resume, lifecycle conflicts, source normalization,
-citation validation, fallback synthesis, provider failure routing, production API
-wiring, webhook validation/retries, SQLite persistence, and complete multipart
-Telegram delivery without making live API calls.
+Tests cover graph interrupt/resume, CLI lifecycle, API authorization/readiness,
+submission tracking, source normalization, citation validation, fallback synthesis,
+provider failure routing, webhook validation/retries, SQLite persistence, and complete
+multipart Telegram delivery without making live API calls.
+
+Build and smoke-test the distributions with:
+
+```bash
+python -m build
+pip install --force-reinstall --no-deps dist/loopgate-*.whl
+loopgate --help
+```
+
+GitHub Actions runs the suite on Python 3.11 and 3.12 and builds/installs the wheel.
 
 ## Environment variables
 
@@ -143,9 +183,11 @@ See [`.env.example`](.env.example) for the full list:
 | --- | --- |
 | `OPENAI_API_KEY` | OpenAI key for digest synthesis |
 | `OPENAI_MODEL` | Model name (default `gpt-4o-mini`) |
-| `TAVILY_API_KEY` | Tavily key for web research |
+| `TAVILY_API_KEY` | Tavily key for web research and API readiness |
+| `LOOPGATE_ENV` | `development` by default; `production` enforces security configuration |
+| `LOOPGATE_API_KEY` | `X-API-Key` required for research/status when configured; required in production |
 | `TELEGRAM_BOT_TOKEN` | Bot that delivers approval prompts |
-| `TELEGRAM_CHAT_ID` | Chat that receives digests |
+| `TELEGRAM_CHAT_ID` | Chat that receives digests and is authorized to approve them |
 | `TELEGRAM_WEBHOOK_SECRET` | Shared secret checked on every webhook call |
 | `LOOPGATE_CHECKPOINT_DB` | Optional SQLite path for durable checkpoints (extras required) |
 | `LANGFUSE_*` | Reserved for optional observability wiring |
@@ -161,6 +203,8 @@ src/
   pipeline.py         PipelineRunner: start, resume, status
   utils/telegram.py   Telegram Bot API client
   config.py           env-backed Settings
-  main.py             CLI (run / serve)
+  main.py             CLI (run / status / resume / serve)
 tests/                unit + integration tests with fakes
+constraints.txt       Verified runtime dependency constraints
+.github/workflows/    Test, build, and wheel-install CI
 ```

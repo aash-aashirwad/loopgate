@@ -19,10 +19,13 @@ The CLI and API share `PipelineRunner`; they are not separate pipeline implement
 
 ```text
 pyproject.toml              Package metadata, dependencies, extras, console script
-README.md                   User setup, API examples, webhook registration
+constraints.txt             Verified runtime dependency constraints for deployment
+MANIFEST.in                 Includes environment template, license, and constraints in sdists
+README.md                   User setup, API examples, webhook registration, deployment limits
 .env.example                Documented environment template; contains placeholders only
+.github/workflows/tests.yml Python 3.11/3.12 tests, build, and wheel-install smoke test
 src/
-  main.py                   argparse CLI: run and serve
+  main.py                   argparse CLI: run, status, resume, and serve
   config.py                 Frozen Settings dataclass and cached environment loading
   checkpointing.py          MemorySaver/AsyncSqliteSaver selection
   pipeline.py               PipelineRunner, lifecycle errors, PipelineStatus
@@ -33,6 +36,8 @@ src/
   utils/telegram.py         Async Telegram Bot API wrapper
   agents/                   Empty package placeholder; no agents are implemented here
 tests/
+  test_cli.py               CLI status/resume, cleanup, and configuration checks
+  test_config.py            Environment loading and security defaults
   test_pipeline.py          Interrupt/resume, decisions, conflicts, no-LLM fallback
   test_failures.py          Provider failures, sanitized errors, fallback recovery
   test_research_quality.py  Source normalization, citations, validation, provider limits
@@ -51,6 +56,7 @@ The import package is literally named `src`. This is a flat setuptools package d
 - `messages` uses LangGraph's `add_messages` reducer, so message updates append rather than replace the history.
 - `PipelineRunner.start()` creates a new thread, initializes state, drains the graph until the interrupt or failure route, and returns a status snapshot. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires the exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion.
 - Each runner serializes start/resume operations per thread with an `asyncio.Lock`. These locks are process-local.
+- The API reserves accepted submissions under an app-level `asyncio.Lock`, so same-process immediate polls return `running` and simultaneous duplicate IDs conflict before research starts. Pre-checkpoint background exceptions remain visible as `failed`. This registry is process-local and is removed once checkpoint state exists; it is not a durable queue.
 - `PipelineStatus.to_dict()` derives public states `failed`, `awaiting_approval`, `running`, or `completed`, with error state taking precedence over graph next nodes. Unknown threads raise `PipelineNotFound`; resuming anything other than the review interruption raises `PipelineNotAwaitingApproval`.
 - Research failures are logged with details and stored as sanitized public errors in graph state. They terminate before review and do not send Telegram approval prompts. OpenAI failures/timeouts and invalid model output instead select the source-excerpt fallback with `fallback_reason` metadata and no public provider details.
 - Tavily results are normalized to bounded `{title, url, content}` records, restricted to HTTP(S) URLs, deduplicated after fragment removal, and capped at five sources/4,000 content characters each. LLM output must contain the required sections and valid citations. The application appends a deterministic `### Sources` manifest to every reviewable digest.
@@ -71,7 +77,9 @@ SQLite persistence does not make per-thread locks distributed, and the in-memory
 
 | Variable | Behavior |
 | --- | --- |
-| `TAVILY_API_KEY` | Required for real research and checked by the CLI before starting |
+| `TAVILY_API_KEY` | Required for real research; checked by CLI, readiness, and API submission |
+| `LOOPGATE_ENV` | Defaults to `development`; `production` requires API and webhook secrets |
+| `LOOPGATE_API_KEY` | Compared with `X-API-Key` for research/status; required in production |
 | `OPENAI_API_KEY` | Optional; without it, compilation uses the no-LLM source fallback |
 | `OPENAI_MODEL` | OpenAI model, default `gpt-4o-mini` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Both are required to enable Telegram delivery |
@@ -82,9 +90,9 @@ SQLite persistence does not make per-thread locks distributed, and the in-memory
 Security rules for changes:
 
 - Never commit `.env`, real credentials, or checkpoint contents. `.env`, `.env.local`, and `data/` are gitignored; use `.env.example` for placeholders.
-- Always configure `TELEGRAM_WEBHOOK_SECRET` on an exposed server. If it is absent, the application logs a warning and accepts unsigned webhook calls, including the local-testing payload format.
-- Secret comparison uses `secrets.compare_digest`; preserve constant-time comparison when changing validation.
-- The research endpoints have no authentication layer. Bind development servers locally unless access control is supplied externally.
+- `LOOPGATE_ENV=production` fails application creation unless `LOOPGATE_API_KEY` and `TELEGRAM_WEBHOOK_SECRET` are configured. Production also rejects direct non-Telegram approval payloads. Development retains optional API authentication and unsigned local testing with a warning.
+- Research/status API keys, webhook secrets, and configured Telegram chat IDs use `secrets.compare_digest`; preserve constant-time comparison when changing validation. Real callbacks must match `TELEGRAM_CHAT_ID` when configured.
+- Development mode without `LOOPGATE_API_KEY` leaves research endpoints unauthenticated. Bind development servers locally unless access control is supplied externally.
 - API-created thread IDs are limited to 48 characters and `[A-Za-z0-9_-]+`. Telegram callback data is `approve:<thread_id>` or `reject:<thread_id>` and must remain within 64 characters as enforced by the client.
 - Telegram messages are capped at 4,096 characters; long digests use lossless multipart delivery rather than truncation. Source content is capped at 4,000 characters per result in checkpoints and LLM prompts.
 - Checkpoints can contain source text, prompts/messages, digests, and errors; protect the database accordingly.
@@ -92,7 +100,7 @@ Security rules for changes:
 
 ## Setup, build, and run commands
 
-Python 3.11 or newer is required. The project uses setuptools with the PEP 517 `setuptools.build_meta` backend. There is no dependency lockfile and no custom build script.
+Python 3.11 or newer is required. The project uses setuptools with the PEP 517 `setuptools.build_meta` backend. `constraints.txt` captures the verified runtime dependency set for constrained deployment installs; `MANIFEST.in` includes it with sdists.
 
 ```bash
 python -m venv venv
@@ -116,7 +124,7 @@ loopgate run --topic "LangGraph human-in-the-loop patterns"
 python -m src.main run --topic "LangGraph human-in-the-loop patterns"
 ```
 
-For a non-interactive CLI run, append `--decision approve` or `--decision reject`. An optional `--thread-id` selects the checkpoint thread. Telegram digest delivery belongs to the API path, not the CLI.
+For a non-interactive CLI run, append `--decision approve` or `--decision reject`. An optional `--thread-id` selects the checkpoint thread. `loopgate status <thread_id>` inspects durable state, and `loopgate resume <thread_id> --decision approve|reject` resumes it after restart. These commands construct and close runners inside async functions and do not require provider keys. Telegram digest delivery belongs to the API path, not the CLI.
 
 Start the API with either:
 
@@ -128,12 +136,12 @@ uvicorn src.api.main:app --reload
 API surface:
 
 - `GET /` lists endpoints.
-- `GET /health` reports service and Telegram configuration status.
-- `POST /research` accepts a topic of 3–500 characters after trimming plus an optional thread ID, returns HTTP 202, and schedules research with FastAPI `BackgroundTasks`. Existing thread IDs return HTTP 409; the runner remains the final create-only guard against races.
-- `GET /research/{thread_id}` uses the lifespan runner and returns checkpoint status; `include_digest` and `include_messages` query flags control optional fields.
+- `GET /health` is liveness; `GET /health/ready` reports Tavily readiness and returns 503 when unconfigured.
+- `POST /research` accepts a topic of 3–500 characters after trimming plus an optional thread ID, returns HTTP 202, and schedules research with FastAPI `BackgroundTasks`. Missing Tavily configuration returns 503. Existing or reserved thread IDs return HTTP 409; the app reservation and runner create-only guard handle same-process races.
+- `GET /research/{thread_id}` uses the lifespan runner and returns checkpoint or accepted-submission status; `include_digest` and `include_messages` query flags control optional fields. Research/status routes require `X-API-Key` when `LOOPGATE_API_KEY` is configured.
 - `POST /webhook/telegram` accepts Telegram callback queries. For local testing it also accepts `{"thread_id": "...", "action": "approve"}` (or `reject`). Unknown/already-decided callbacks remain HTTP 200; unexpected resume failures return HTTP 503 and ask the operator to retry.
 
-See `README.md` for request examples and Telegram `setWebhook` registration. Runtime packaging is limited to the Python package; no Dockerfile, docker-compose file, process-manager configuration, CI workflow, or automated deployment process is present. API background work is in-process, and durable production-like use requires explicitly enabling SQLite and deploying the webhook behind a reachable HTTPS endpoint.
+See `README.md` for request examples and Telegram `setWebhook` registration. Runtime packaging is limited to the Python package; no Dockerfile, docker-compose file, process-manager configuration, or automated deployment process is present. GitHub Actions tests Python 3.11/3.12 and builds/installs the wheel. API background work and accepted-submission tracking are in-process; supported production-like use is one worker with explicit SQLite, persistent storage, backups, and an HTTPS webhook endpoint.
 
 ## Testing instructions
 
@@ -158,7 +166,8 @@ pytest -q
 Testing conventions:
 
 - Patch collaborators at their use site, for example `src.graph.nodes.TavilyClient`, `src.graph.nodes.ChatOpenAI`, and `src.graph.nodes.get_settings`.
-- API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs. Keep the default-wiring regression test that patches `PipelineRunner` construction without injecting a runner.
+- API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs. Keep the default-wiring regression test that patches `PipelineRunner` construction without injecting a runner. Security tests cover API keys, production requirements, and Telegram chat authorization.
+- CLI tests patch `src.main.PipelineRunner`, capture terminal output, and assert runner cleanup on success and failure.
 - Telegram HTTP tests use `httpx.MockTransport`.
 - Pipeline tests force `LOOPGATE_CHECKPOINT_DB` empty and clear the settings cache to avoid leaking developer configuration into tests.
 - SQLite tests use temporary directories and close connections. They are skipped when the optional SQLite extra is unavailable; install that extra when changing checkpoint behavior so those tests actually execute.

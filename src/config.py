@@ -36,6 +36,8 @@ class Settings:
     openai_model: str = "gpt-4o-mini"
     tavily_api_key: str | None = None
 
+    api_key: str | None = None
+    environment: str = "development"
     telegram_bot_token: str | None = None
     telegram_chat_id: str | None = None
     telegram_webhook_secret: str | None = None
@@ -52,12 +54,18 @@ class Settings:
         """True when the bot can actually deliver approval prompts."""
         return bool(self.telegram_bot_token and self.telegram_chat_id)
 
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() == "production"
+
 
 def _load_settings() -> Settings:
     return Settings(
         openai_api_key=_clean(os.getenv("OPENAI_API_KEY")),
-        openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        openai_model=_clean(os.getenv("OPENAI_MODEL")) or "gpt-4o-mini",
         tavily_api_key=_clean(os.getenv("TAVILY_API_KEY")),
+        api_key=_clean(os.getenv("LOOPGATE_API_KEY")),
+        environment=_clean(os.getenv("LOOPGATE_ENV")) or "development",
         telegram_bot_token=_clean(os.getenv("TELEGRAM_BOT_TOKEN")),
         telegram_chat_id=_clean(os.getenv("TELEGRAM_CHAT_ID")),
         telegram_webhook_secret=_clean(os.getenv("TELEGRAM_WEBHOOK_SECRET")),

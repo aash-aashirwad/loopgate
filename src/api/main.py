@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 
 from src.config import Settings, get_settings
@@ -98,6 +99,42 @@ def _is_valid_secret(request: Request, settings: Settings) -> bool:
     return secrets.compare_digest(supplied, expected)
 
 
+def _is_valid_api_key(request: Request, settings: Settings) -> bool:
+    if not settings.api_key:
+        return True
+    supplied = request.headers.get("x-api-key", "")
+    return secrets.compare_digest(supplied, settings.api_key)
+
+
+def _is_authorized_telegram_chat(update: dict[str, Any], settings: Settings) -> bool:
+    expected = settings.telegram_chat_id
+    if not expected:
+        return True
+    callback = update.get("callback_query")
+    message = callback.get("message") if isinstance(callback, dict) else None
+    chat = message.get("chat") if isinstance(message, dict) else None
+    supplied = str(chat.get("id") or "") if isinstance(chat, dict) else ""
+    return bool(supplied) and secrets.compare_digest(supplied, expected)
+
+
+def _validate_security_settings(settings: Settings) -> None:
+    if not settings.is_production:
+        return
+    missing = [
+        name
+        for name, value in (
+            ("LOOPGATE_API_KEY", settings.api_key),
+            ("TELEGRAM_WEBHOOK_SECRET", settings.telegram_webhook_secret),
+        )
+        if not value
+    ]
+    if missing:
+        raise ValueError(
+            "Production security configuration is incomplete: set "
+            + ", ".join(missing)
+        )
+
+
 def create_app(
     *,
     runner: PipelineRunner | None = None,
@@ -106,6 +143,7 @@ def create_app(
 ) -> FastAPI:
     """Application factory so tests can inject fake collaborators."""
     settings = settings or get_settings()
+    _validate_security_settings(settings)
     telegram = telegram or TelegramClient.from_settings(settings)
 
     if not settings.telegram_webhook_secret:
@@ -117,12 +155,21 @@ def create_app(
         try:
             status = await app.state.runner.start(topic, thread_id=thread_id)
         except PipelineConflict:
+            app.state.submissions.pop(thread_id, None)
             logger.warning("Research thread already exists: %s", thread_id)
             return
         except Exception:
+            submission = app.state.submissions.get(thread_id)
+            if submission is not None:
+                submission.update(
+                    status="failed",
+                    next=[],
+                    error="Research failed before a checkpoint was created.",
+                )
             logger.exception("Research run failed for thread %s", thread_id)
             return
 
+        app.state.submissions.pop(thread_id, None)
         if status.values.get("error") or not status.is_pending:
             logger.warning(
                 "Thread %s stopped before the review gate: %s",
@@ -178,6 +225,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        app.state.submission_lock = asyncio.Lock()
         # Built here, inside a running loop, so LOOPGATE_CHECKPOINT_DB can select
         # the durable AsyncSqliteSaver (which requires an event loop at init).
         built_here = app.state.runner is None
@@ -199,18 +247,25 @@ def create_app(
             "Stateful research pipeline with a LangGraph interrupt gate and "
             "Telegram webhook approvals."
         ),
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.runner = runner
     app.state.telegram = telegram
+    app.state.submissions = {}
 
     @app.get("/")
     async def root() -> dict[str, Any]:
         return {
             "service": "loopgate",
-            "endpoints": ["/health", "/research", "/research/{thread_id}", "/webhook/telegram"],
+            "endpoints": [
+                "/health",
+                "/health/ready",
+                "/research",
+                "/research/{thread_id}",
+                "/webhook/telegram",
+            ],
         }
 
     @app.get("/health")
@@ -221,21 +276,57 @@ def create_app(
             "telegram_enabled": telegram.enabled,
         }
 
+    @app.get("/health/ready")
+    async def readiness_check(response: Response) -> dict[str, Any]:
+        ready = bool(settings.tavily_api_key)
+        response.status_code = 200 if ready else 503
+        return {
+            "status": "ready" if ready else "unavailable",
+            "service": "loopgate-backend",
+            "tavily_configured": ready,
+            "telegram_enabled": telegram.enabled,
+        }
+
     @app.post("/research", status_code=202)
     async def start_research(
-        payload: ResearchRequest, background_tasks: BackgroundTasks
+        payload: ResearchRequest, background_tasks: BackgroundTasks, request: Request
     ) -> dict[str, Any]:
-        thread_id = payload.thread_id or uuid4().hex
-        try:
-            await app.state.runner.status(thread_id)
-        except PipelineNotFound:
-            pass
-        else:
+        if not _is_valid_api_key(request, settings):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
+        if not settings.tavily_api_key:
             raise HTTPException(
-                status_code=409, detail=f"Thread already exists: {thread_id}"
+                status_code=503, detail="TAVILY_API_KEY is not configured"
             )
 
-        background_tasks.add_task(_run_research, thread_id, payload.topic)
+        thread_id = payload.thread_id or uuid4().hex
+        async with app.state.submission_lock:
+            if thread_id in app.state.submissions:
+                raise HTTPException(
+                    status_code=409, detail=f"Thread already exists: {thread_id}"
+                )
+            try:
+                await app.state.runner.status(thread_id)
+            except PipelineNotFound:
+                pass
+            else:
+                raise HTTPException(
+                    status_code=409, detail=f"Thread already exists: {thread_id}"
+                )
+
+            app.state.submissions[thread_id] = {
+                "thread_id": thread_id,
+                "status": "running",
+                "approval_status": "pending",
+                "next": ["researcher"],
+                "topic": payload.topic,
+                "source_count": 0,
+                "error": None,
+                "digest": "",
+                "messages": [],
+            }
+            background_tasks.add_task(_run_research, thread_id, payload.topic)
+
         return {
             "thread_id": thread_id,
             "status": "started",
@@ -245,13 +336,25 @@ def create_app(
     @app.get("/research/{thread_id}")
     async def get_research(
         thread_id: str,
+        request: Request,
         include_digest: bool = Query(default=True),
         include_messages: bool = Query(default=True),
     ) -> dict[str, Any]:
+        if not _is_valid_api_key(request, settings):
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
         try:
             status = await app.state.runner.status(thread_id)
         except PipelineNotFound as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            submission = app.state.submissions.get(thread_id)
+            if submission is None:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            payload = dict(submission)
+            if not include_digest:
+                payload.pop("digest", None)
+            if not include_messages:
+                payload.pop("messages", None)
+            return payload
         return status.to_dict(
             include_digest=include_digest,
             include_messages=include_messages,
@@ -277,6 +380,13 @@ def create_app(
             if is_telegram and callback_query.get("id")
             else None
         )
+
+        if settings.is_production and not is_telegram:
+            raise HTTPException(
+                status_code=400, detail="Only Telegram callback updates are allowed"
+            )
+        if is_telegram and not _is_authorized_telegram_chat(update, settings):
+            raise HTTPException(status_code=403, detail="Unauthorized Telegram chat")
 
         if action is None:
             if callback_id:

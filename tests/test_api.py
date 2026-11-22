@@ -18,6 +18,9 @@ from src.pipeline import (
 )
 
 SECRET_HEADERS = {"X-Telegram-Bot-Api-Secret-Token": "test-secret"}
+TEST_SETTINGS = Settings(
+    telegram_webhook_secret="test-secret", tavily_api_key="tavily-key"
+)
 
 
 class FakeRunner:
@@ -27,9 +30,11 @@ class FakeRunner:
         resume_error: Exception | None = None,
         start_error: str | None = None,
         start_digest: str = "# Digest",
+        start_exception: Exception | None = None,
     ) -> None:
         self.resume_error = resume_error
         self.start_error = start_error
+        self.start_exception = start_exception
         self.start_digest = start_digest
         self.start_calls: list[tuple[str, str | None]] = []
         self.resume_calls: list[tuple[str, str]] = []
@@ -38,6 +43,8 @@ class FakeRunner:
 
     async def start(self, topic: str, *, thread_id: str | None = None) -> PipelineStatus:
         self.start_calls.append((topic, thread_id))
+        if self.start_exception is not None:
+            raise self.start_exception
         thread_id = thread_id or "generated"
         if thread_id in self.threads:
             raise PipelineConflict(f"Thread already exists: {thread_id}")
@@ -103,14 +110,18 @@ class FakeTelegram:
 
 class WebhookTests(unittest.TestCase):
     def _client(
-        self, *, runner: FakeRunner | None = None, telegram: FakeTelegram | None = None
+        self,
+        *,
+        runner: FakeRunner | None = None,
+        telegram: FakeTelegram | None = None,
+        settings: Settings | None = None,
     ) -> tuple[TestClient, FakeRunner, FakeTelegram]:
         self.runner = runner or FakeRunner()
         self.telegram = telegram or FakeTelegram()
         app = create_app(
             runner=self.runner,  # type: ignore[arg-type]
             telegram=self.telegram,  # type: ignore[arg-type]
-            settings=Settings(telegram_webhook_secret="test-secret"),
+            settings=settings or TEST_SETTINGS,
         )
         self._client_context = TestClient(app)
         return self._client_context.__enter__(), self.runner, self.telegram
@@ -125,6 +136,51 @@ class WebhookTests(unittest.TestCase):
         response = client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["service"], "loopgate-backend")
+
+    def test_readiness_reports_provider_configuration(self) -> None:
+        client, _, _ = self._client()
+        response = client.get("/health/ready")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "ready")
+
+    def test_missing_tavily_configuration_is_not_ready(self) -> None:
+        client, runner, _ = self._client(settings=Settings())
+        readiness = client.get("/health/ready")
+        started = client.post("/research", json={"topic": "telemetry trends"})
+
+        self.assertEqual(readiness.status_code, 503)
+        self.assertEqual(started.status_code, 503)
+        self.assertEqual(runner.start_calls, [])
+
+    def test_api_key_protects_research_and_status(self) -> None:
+        settings = Settings(tavily_api_key="tavily-key", api_key="api-secret")
+        client, _, _ = self._client(settings=settings)
+        unauthorized = client.post(
+            "/research",
+            json={"topic": "telemetry trends", "thread_id": "thread-a"},
+        )
+        authorized = client.post(
+            "/research",
+            json={"topic": "telemetry trends", "thread_id": "thread-a"},
+            headers={"X-API-Key": "api-secret"},
+        )
+        status_without_key = client.get("/research/thread-a")
+        status_with_key = client.get(
+            "/research/thread-a", headers={"X-API-Key": "api-secret"}
+        )
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(authorized.status_code, 202)
+        self.assertEqual(status_without_key.status_code, 401)
+        self.assertEqual(status_with_key.status_code, 200)
+
+    def test_production_requires_security_configuration(self) -> None:
+        with self.assertRaisesRegex(ValueError, "LOOPGATE_API_KEY"):
+            create_app(
+                runner=FakeRunner(),  # type: ignore[arg-type]
+                telegram=FakeTelegram(),  # type: ignore[arg-type]
+                settings=Settings(environment="production"),
+            )
 
     def test_webhook_requires_secret(self) -> None:
         client, runner, _ = self._client()
@@ -143,6 +199,48 @@ class WebhookTests(unittest.TestCase):
             headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
         )
         self.assertEqual(response.status_code, 401)
+        self.assertEqual(runner.resume_calls, [])
+
+    def test_telegram_chat_authorization(self) -> None:
+        settings = Settings(
+            tavily_api_key="tavily-key",
+            telegram_webhook_secret="test-secret",
+            telegram_chat_id="allowed-chat",
+        )
+        client, runner, _ = self._client(settings=settings)
+        payload = {
+            "callback_query": {
+                "id": "cq1",
+                "data": "approve:thread-a",
+                "message": {"chat": {"id": "wrong-chat"}},
+            }
+        }
+        forbidden = client.post(
+            "/webhook/telegram", json=payload, headers=SECRET_HEADERS
+        )
+        payload["callback_query"]["message"]["chat"]["id"] = "allowed-chat"
+        allowed = client.post(
+            "/webhook/telegram", json=payload, headers=SECRET_HEADERS
+        )
+
+        self.assertEqual(forbidden.status_code, 403)
+        self.assertEqual(allowed.status_code, 200)
+        self.assertEqual(runner.resume_calls, [("thread-a", "approve")])
+
+    def test_production_rejects_non_telegram_webhook_payloads(self) -> None:
+        settings = Settings(
+            environment="production",
+            api_key="api-secret",
+            tavily_api_key="tavily-key",
+            telegram_webhook_secret="test-secret",
+        )
+        client, runner, _ = self._client(settings=settings)
+        response = client.post(
+            "/webhook/telegram",
+            json={"thread_id": "thread-a", "action": "approve"},
+            headers=SECRET_HEADERS,
+        )
+        self.assertEqual(response.status_code, 400)
         self.assertEqual(runner.resume_calls, [])
 
     def test_callback_query_approves_and_acknowledges(self) -> None:
@@ -253,7 +351,7 @@ class WebhookTests(unittest.TestCase):
         with patch("src.api.main.PipelineRunner", return_value=default_runner) as factory:
             app = create_app(
                 telegram=telegram,  # type: ignore[arg-type]
-                settings=Settings(telegram_webhook_secret="test-secret"),
+                settings=TEST_SETTINGS,
             )
             with TestClient(app) as client:
                 started = client.post(
@@ -279,6 +377,44 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(second.status_code, 409)
         self.assertEqual(len(runner.start_calls), 1)
         self.assertEqual(len(telegram.digests), 1)
+
+    def test_reserved_submission_is_visible_and_conflicts(self) -> None:
+        client, runner, _ = self._client()
+        client.app.state.submissions["accepted"] = {
+            "thread_id": "accepted",
+            "status": "running",
+            "approval_status": "pending",
+            "next": ["researcher"],
+            "topic": "accepted topic",
+            "source_count": 0,
+            "error": None,
+            "digest": "",
+            "messages": [],
+        }
+
+        status = client.get("/research/accepted")
+        duplicate = client.post(
+            "/research", json={"topic": "accepted topic", "thread_id": "accepted"}
+        )
+
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["status"], "running")
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(runner.start_calls, [])
+
+    def test_pre_checkpoint_background_failure_remains_visible(self) -> None:
+        client, _, _ = self._client(
+            runner=FakeRunner(start_exception=RuntimeError("startup failed"))
+        )
+        started = client.post(
+            "/research", json={"topic": "telemetry trends", "thread_id": "thread-a"}
+        )
+        status = client.get("/research/thread-a")
+
+        self.assertEqual(started.status_code, 202)
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["status"], "failed")
+        self.assertIn("before a checkpoint", status.json()["error"])
 
     def test_failed_run_does_not_send_approval_prompt(self) -> None:
         client, _, telegram = self._client(

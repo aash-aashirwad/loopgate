@@ -27,6 +27,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip the interactive prompt and apply this decision.",
     )
 
+    status_parser = subparsers.add_parser(
+        "status", help="Inspect a checkpointed pipeline run."
+    )
+    status_parser.add_argument("thread_id", help="Checkpoint thread id.")
+
+    resume_parser = subparsers.add_parser(
+        "resume", help="Apply a decision to a run awaiting review."
+    )
+    resume_parser.add_argument("thread_id", help="Checkpoint thread id.")
+    resume_parser.add_argument(
+        "--decision",
+        required=True,
+        choices=("approve", "reject"),
+        help="Decision to apply at the review gate.",
+    )
+
     serve_parser = subparsers.add_parser("serve", help="Start the FastAPI gateway.")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8000)
@@ -43,6 +59,13 @@ def _print_status(status: PipelineStatus) -> None:
     error = status.values.get("error")
     if error:
         print(f"Error: {error}")
+
+
+def _print_digest(status: PipelineStatus) -> None:
+    if status.digest:
+        print("\n" + "─" * 72)
+        print(status.digest)
+        print("─" * 72)
 
 
 async def _ask_for_decision() -> str:
@@ -96,10 +119,7 @@ async def _pipeline_session(
         return 1
 
     _print_status(status)
-    if status.digest:
-        print("\n" + "─" * 72)
-        print(status.digest)
-        print("─" * 72)
+    _print_digest(status)
 
     if not status.is_pending:
         return 0 if not status.values.get("error") else 1
@@ -114,6 +134,35 @@ async def _pipeline_session(
 
     _print_status(status)
     return 0
+
+
+async def _status(thread_id: str) -> int:
+    runner = PipelineRunner()
+    try:
+        try:
+            status = await runner.status(thread_id)
+        except Exception as exc:
+            print(f"Failed to inspect thread: {exc}", file=sys.stderr)
+            return 1
+        _print_status(status)
+        _print_digest(status)
+        return 0 if not status.values.get("error") else 1
+    finally:
+        await runner.aclose()
+
+
+async def _resume(thread_id: str, decision: str) -> int:
+    runner = PipelineRunner()
+    try:
+        try:
+            status = await runner.resume(thread_id, decision)
+        except Exception as exc:
+            print(f"Failed to resume thread: {exc}", file=sys.stderr)
+            return 1
+        _print_status(status)
+        return 0
+    finally:
+        await runner.aclose()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -134,9 +183,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command == "run":
+    if args.command in {"run", "status", "resume"}:
         try:
-            return asyncio.run(_run(args.topic, args.thread_id, args.decision))
+            if args.command == "run":
+                return asyncio.run(_run(args.topic, args.thread_id, args.decision))
+            if args.command == "status":
+                return asyncio.run(_status(args.thread_id))
+            return asyncio.run(_resume(args.thread_id, args.decision))
         except KeyboardInterrupt:
             print("\nCancelled.", file=sys.stderr)
             return 130
