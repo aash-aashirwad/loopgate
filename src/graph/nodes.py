@@ -15,17 +15,22 @@ from tavily import TavilyClient
 
 from src.config import get_settings
 from src.graph.state import GraphState
+from src.utils.ranking import rank_sources
 
 logger = logging.getLogger(__name__)
 
 _MAX_SOURCES = 5
+_MAX_LOCAL_CANDIDATES = 10
 _MAX_TITLE_CHARS = 300
 _MAX_URL_CHARS = 2_048
 _MAX_SOURCE_CHARS = 4_000
+_MAX_QUERY_CHARS = 500
+_MIN_COVERAGE_SOURCES = 3
 _FALLBACK_EXCERPT_CHARS = 600
 _TAVILY_TIMEOUT_SECONDS = 30.0
 _OPENAI_TIMEOUT_SECONDS = 60.0
 _OPENAI_MAX_COMPLETION_TOKENS = 1_200
+_OPENAI_MAX_PLANNING_TOKENS = 300
 _REQUIRED_SECTIONS = (
     "### Technical Telemetry",
     "### Core Narrative",
@@ -38,8 +43,89 @@ def _message(text: str) -> dict[str, list[AIMessage]]:
     return {"messages": [AIMessage(content=text)]}
 
 
+def _fallback_research_plan(topic: str, max_steps: int) -> list[str]:
+    queries = [
+        f"latest news metrics trends updates on {topic}",
+        f"{topic} technical benchmarks limitations adoption developments",
+        f"{topic} independent analysis comparisons case studies",
+        f"{topic} risks criticisms unresolved problems",
+        f"{topic} primary sources official documentation release notes",
+    ]
+    return queries[:max_steps]
+
+
+def _normalize_research_plan(value: Any, max_steps: int) -> list[str]:
+    if not isinstance(value, dict) or not isinstance(value.get("queries"), list):
+        return []
+    queries: list[str] = []
+    seen: set[str] = set()
+    for item in value["queries"]:
+        query = _normalize_text(item, _MAX_QUERY_CHARS)
+        if not query or query.casefold() in seen:
+            continue
+        queries.append(query)
+        seen.add(query.casefold())
+        if len(queries) == max_steps:
+            break
+    return queries
+
+
+async def research_planner_node(state: GraphState) -> dict[str, Any]:
+    """Plan a bounded set of complementary searches, with a heuristic fallback."""
+    topic = (state.get("topic") or "").strip()
+    settings = get_settings()
+    max_steps = min(max(int(getattr(settings, "max_research_steps", 2)), 1), 5)
+    fallback = _fallback_research_plan(topic, max_steps) if topic else []
+
+    def _planned_update(queries: list[str], mode: str) -> dict[str, Any]:
+        return {
+            "research_plan": queries,
+            "research_step": 0,
+            "coverage_report": {
+                "status": "planned",
+                "planning_mode": mode,
+                "queries_executed": 0,
+            },
+            "error": None,
+            **_message(f"Research planner selected {len(queries)} queries ({mode})."),
+        }
+
+    if not topic or not settings.openai_api_key or not settings.tavily_api_key:
+        return _planned_update(fallback, "heuristic")
+
+    prompt = f"""You are the research planning agent for loopgate.
+Create up to {max_steps} complementary web search queries for the operator topic below.
+The first query should cover recent developments. Later queries should target measurable
+evidence, technical limitations, independent analysis, or primary sources. Keep every
+query directly relevant to the topic and return only JSON in this exact shape:
+{{"queries": ["query one", "query two"]}}
+
+Operator topic (JSON data): {json.dumps(topic)}
+"""
+    try:
+        llm = ChatOpenAI(
+            model=settings.openai_model,
+            temperature=0,
+            api_key=settings.openai_api_key,
+            timeout=_OPENAI_TIMEOUT_SECONDS,
+            max_completion_tokens=_OPENAI_MAX_PLANNING_TOKENS,
+        )
+        response = await llm.ainvoke(prompt)
+        if isinstance(response.content, str):
+            plan = _normalize_research_plan(json.loads(response.content), max_steps)
+            if plan:
+                return _planned_update(plan, "openai")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        logger.warning("Research planner returned invalid JSON; using heuristic plan")
+    except Exception:  # pragma: no cover - depends on external service
+        logger.exception("Research planning failed; using heuristic plan")
+    else:
+        logger.warning("Research planner returned an invalid plan; using heuristic plan")
+    return _planned_update(fallback, "heuristic")
+
+
 async def research_node(state: GraphState) -> dict[str, Any]:
-    """Search the web for the requested topic and store the raw results."""
+    """Execute one planned search and merge new evidence into checkpointed state."""
     topic = (state.get("topic") or "").strip()
     if not topic:
         return {
@@ -56,28 +142,74 @@ async def research_node(state: GraphState) -> dict[str, Any]:
             **_message("Research node aborted: TAVILY_API_KEY is not configured."),
         }
 
+    step = state.get("research_step", 0)
+    plan = state.get("research_plan") or _fallback_research_plan(topic, 1)
+    if step >= len(plan):
+        return _message("Research node skipped because every planned query was executed.")
+    query = plan[step]
+    existing = state.get("raw_data") or []
+    local_ranking = bool(getattr(settings, "local_ranking_enabled", False))
+    candidate_limit = _MAX_LOCAL_CANDIDATES if local_ranking else _MAX_SOURCES
     client = TavilyClient(api_key=settings.tavily_api_key)
 
     def _search() -> dict[str, Any]:
         return client.search(
-            query=f"latest news metrics trends updates on {topic}",
+            query=query,
             search_depth="advanced",
-            max_results=_MAX_SOURCES,
+            max_results=candidate_limit,
             timeout=_TAVILY_TIMEOUT_SECONDS,
         )
 
     try:
         # Tavily's client is synchronous; keep the event loop responsive.
         search_result = await asyncio.to_thread(_search)
-        sources = _normalize_sources(search_result.get("results", []))
+        candidates = _normalize_sources(
+            search_result.get("results", []), candidate_limit
+        )
+        sources, ranking_status = await asyncio.to_thread(
+            _apply_local_ranking, query, candidates, enabled=local_ranking
+        )
+        merged = _merge_sources(existing, sources)
+        report = dict(state.get("coverage_report") or {})
+        report.update(
+            {
+                "last_query": query,
+                "new_sources": len(merged) - len(existing),
+                "queries_executed": step + 1,
+                "search_error": False,
+                "local_ranking": ranking_status,
+            }
+        )
         return {
-            "raw_data": sources,
+            "raw_data": merged,
+            "research_step": step + 1,
+            "coverage_report": report,
             "approval_status": "pending",
             "error": None,
-            **_message(f"Research node collected {len(sources)} sources for '{topic}'."),
+            **_message(
+                f"Research pass {step + 1} added {len(merged) - len(existing)} "
+                f"sources for '{topic}'."
+            ),
         }
     except Exception:  # pragma: no cover - depends on external service
         logger.exception("Research search failed")
+        if existing:
+            report = dict(state.get("coverage_report") or {})
+            report.update(
+                {
+                    "last_query": query,
+                    "new_sources": 0,
+                    "queries_executed": step + 1,
+                    "search_error": True,
+                }
+            )
+            return {
+                "research_step": step + 1,
+                "coverage_report": report,
+                **_message(
+                    "Follow-up research failed; compilation will retain existing sources."
+                ),
+            }
         return {
             "error": "Research search failed. Check server logs for details.",
             "approval_status": "pending",
@@ -109,10 +241,13 @@ def _normalize_url(value: Any) -> str:
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, parsed.query, ""))
 
 
-def _normalize_sources(results: Any) -> list[dict[str, str]]:
+def _normalize_sources(
+    results: Any, limit: int = _MAX_SOURCES
+) -> list[dict[str, str]]:
     """Return a bounded, deduplicated list of usable source records."""
     if not isinstance(results, list):
         return []
+    limit = min(max(limit, 1), _MAX_LOCAL_CANDIDATES)
     sources: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     for item in results:
@@ -131,9 +266,40 @@ def _normalize_sources(results: Any) -> list[dict[str, str]]:
             }
         )
         seen_urls.add(url)
-        if len(sources) == _MAX_SOURCES:
+        if len(sources) == limit:
             break
     return sources
+
+
+def _merge_sources(
+    existing: list[dict[str, Any]], new_sources: list[dict[str, str]]
+) -> list[dict[str, Any]]:
+    merged = list(existing[:_MAX_SOURCES])
+    seen_urls = {str(item.get("url")) for item in merged}
+    for source in new_sources:
+        if source["url"] in seen_urls:
+            continue
+        merged.append(source)
+        seen_urls.add(source["url"])
+        if len(merged) == _MAX_SOURCES:
+            break
+    return merged
+
+
+def _apply_local_ranking(
+    query: str, sources: list[dict[str, str]], *, enabled: bool
+) -> tuple[list[dict[str, str]], str]:
+    if not enabled:
+        return sources[:_MAX_SOURCES], "disabled"
+    try:
+        ranked = rank_sources(query, sources)
+    except ImportError:
+        logger.warning("Local ranking requested but PyTorch is not installed")
+        return sources[:_MAX_SOURCES], "unavailable"
+    except Exception:
+        logger.exception("Local ranking failed; retaining provider order")
+        return sources[:_MAX_SOURCES], "failed"
+    return ranked[:_MAX_SOURCES], "applied"
 
 
 def _format_sources(raw_data: list[dict[str, Any]]) -> str:
@@ -175,17 +341,77 @@ def _append_source_manifest(content: str, raw_data: list[dict[str, Any]]) -> str
     return f"{content.rstrip()}\n\n{_source_manifest(raw_data)}"
 
 
+async def evidence_review_node(state: GraphState) -> dict[str, Any]:
+    """Evaluate evidence diversity and request another bounded search when useful."""
+    raw_data = state.get("raw_data") or []
+    report = dict(state.get("coverage_report") or {})
+    step = state.get("research_step", 0)
+    plan = state.get("research_plan") or []
+    domains = {
+        (urlsplit(str(item.get("url"))).hostname or "").removeprefix("www.")
+        for item in raw_data
+    }
+    domains.discard("")
+    sufficient = len(raw_data) >= _MIN_COVERAGE_SOURCES and len(domains) >= 2
+    exhausted = step >= len(plan)
+    repeated_evidence = bool(raw_data) and report.get("new_sources") == 0
+    continue_research = not (
+        state.get("error") or sufficient or exhausted or repeated_evidence
+    )
+
+    if state.get("error"):
+        status = "failed"
+        reason = "research failed"
+    elif sufficient:
+        status = "sufficient"
+        reason = "source count and domain diversity meet the coverage threshold"
+    elif exhausted:
+        status = "partial" if raw_data else "insufficient"
+        reason = "all planned searches were executed"
+    elif repeated_evidence:
+        status = "partial"
+        reason = "the latest search produced no new sources"
+    else:
+        status = "researching"
+        reason = "additional planned evidence is needed"
+
+    report.update(
+        {
+            "status": status,
+            "reason": reason,
+            "source_count": len(raw_data),
+            "unique_domains": len(domains),
+            "queries_executed": step,
+            "continue_research": continue_research,
+        }
+    )
+    return {
+        "coverage_report": report,
+        **_message(f"Evidence review: {status}; {reason}."),
+    }
+
+
+def route_after_evidence_review(state: GraphState) -> str:
+    """Loop only while the bounded evidence reviewer requests another search."""
+    if state.get("coverage_report", {}).get("continue_research"):
+        return "research"
+    return "compile"
+
+
 def _compile_from_sources(
-    topic: str,
-    raw_data: list[dict[str, Any]],
+    state: GraphState,
     *,
     fallback_reason: str,
 ) -> dict[str, Any]:
     """Build a reviewable digest from bounded source excerpts without an LLM."""
+    topic = state.get("topic") or "General Research"
+    raw_data = state.get("raw_data") or []
     reasons = {
         "openai_not_configured": "OPENAI_API_KEY is not configured",
         "openai_error": "OpenAI synthesis failed or timed out",
-        "invalid_model_output": "OpenAI output did not pass citation and section validation",
+        "invalid_model_output": (
+            "OpenAI output did not pass citation and section validation"
+        ),
     }
     reason = reasons.get(fallback_reason, "model synthesis is unavailable")
     telemetry_lines = "\n".join(
@@ -220,6 +446,8 @@ def _compile_from_sources(
         "compiled_digest": digest,
         "extracted_metrics": {
             "source_count": len(raw_data),
+            "research_steps": state.get("research_step", 0),
+            "coverage_status": (state.get("coverage_report") or {}).get("status"),
             "llm_synthesis": False,
             "fallback_reason": fallback_reason,
         },
@@ -258,9 +486,7 @@ async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
 
     settings = get_settings()
     if not settings.openai_api_key:
-        return _compile_from_sources(
-            topic, raw_data, fallback_reason="openai_not_configured"
-        )
+        return _compile_from_sources(state, fallback_reason="openai_not_configured")
 
     prompt = f"""You are an advanced intelligence synthesis engine for the project 'loopgate'.
 Compile a precise weekly research digest on the topic: '{topic}'.
@@ -294,14 +520,14 @@ Source records (JSON data):
         if not isinstance(content, str) or not _is_valid_model_digest(
             content, len(raw_data)
         ):
-            return _compile_from_sources(
-                topic, raw_data, fallback_reason="invalid_model_output"
-            )
+            return _compile_from_sources(state, fallback_reason="invalid_model_output")
 
         return {
             "compiled_digest": _append_source_manifest(content, raw_data),
             "extracted_metrics": {
                 "source_count": len(raw_data),
+                "research_steps": state.get("research_step", 0),
+                "coverage_status": (state.get("coverage_report") or {}).get("status"),
                 "llm_synthesis": True,
                 "fallback_reason": None,
             },
@@ -310,7 +536,7 @@ Source records (JSON data):
         }
     except Exception:  # pragma: no cover - depends on external service
         logger.exception("Digest compilation failed; using source fallback")
-        return _compile_from_sources(topic, raw_data, fallback_reason="openai_error")
+        return _compile_from_sources(state, fallback_reason="openai_error")
 
 
 def route_after_compilation(state: GraphState) -> str:

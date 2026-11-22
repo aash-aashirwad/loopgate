@@ -10,10 +10,13 @@ from langgraph.graph import END, START, StateGraph
 
 from src.graph.nodes import (
     digest_compiler_node,
+    evidence_review_node,
     finalize_node,
     research_node,
+    research_planner_node,
     review_gate_node,
     route_after_compilation,
+    route_after_evidence_review,
     route_after_review,
 )
 from src.graph.state import GraphState
@@ -29,8 +32,13 @@ def build_graph(
 
     Execution order::
 
-        START -> researcher -> compiler -> [INTERRUPT] review_gate -> finalize -> END
-                                   └──────> END on research/compilation failure
+        START -> planner -> researcher -> evidence_review -> compiler
+                             ^               │                  │
+                             └───────────────┘                  │
+                                                    [INTERRUPT] review_gate
+                                                                      │
+                                                                   finalize
+        Research and compilation failures route to END before human review.
 
     The graph halts *before* ``review_gate``. A caller can inspect the compiled
     digest, persist a decision with ``aupdate_state``, then resume with
@@ -38,13 +46,21 @@ def build_graph(
     """
     workflow = StateGraph(GraphState)
 
+    workflow.add_node("planner", research_planner_node)
     workflow.add_node("researcher", research_node)
+    workflow.add_node("evidence_review", evidence_review_node)
     workflow.add_node("compiler", digest_compiler_node)
     workflow.add_node(REVIEW_NODE, review_gate_node)
     workflow.add_node("finalize", finalize_node)
 
-    workflow.add_edge(START, "researcher")
-    workflow.add_edge("researcher", "compiler")
+    workflow.add_edge(START, "planner")
+    workflow.add_edge("planner", "researcher")
+    workflow.add_edge("researcher", "evidence_review")
+    workflow.add_conditional_edges(
+        "evidence_review",
+        route_after_evidence_review,
+        {"research": "researcher", "compile": "compiler"},
+    )
     workflow.add_conditional_edges(
         "compiler",
         route_after_compilation,

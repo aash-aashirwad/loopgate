@@ -7,30 +7,34 @@ the graph from a persisted state.
 ## Architecture
 
 ```text
-START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_gate]
-                                   │                            │
-                                   │                       approve/reject
-                                   │                            │
-                                   └────────> END on error    review_gate
-                                                                │
-                                                               finalize
-                                                                │
-                                                               END
+START -> planner -> researcher -> evidence_review -> compiler
+                     ^               │                 │
+                     └───────────────┘                 ├──> [INTERRUPT before review_gate]
+                     bounded follow-up                 │             approve/reject
+                                                       │                  review_gate
+                                                       │                      │
+                                                       └──> END on error    finalize
+                                                                                │
+                                                                               END
 ```
 
-- **State** – `GraphState` tracks the topic, messages, scraped results, compiled digest,
-  `approval_status` (`pending` | `approved` | `rejected`), and any provider error.
-  Public run states are `running`, `awaiting_approval`, `completed`, and `failed`.
+- **State** – `GraphState` tracks the topic, messages, research plan and progress,
+  evidence coverage, normalized sources, compiled digest, `approval_status`
+  (`pending` | `approved` | `rejected`), and any provider error. Public run states are
+  `running`, `awaiting_approval`, `completed`, and `failed`; status also exposes
+  `research_step` and coverage metadata.
 - **Checkpoints** – in-process `MemorySaver` by default; set `LOOPGATE_CHECKPOINT_DB`
   to a SQLite file path and every `PipelineRunner` (CLI and API) uses a durable
   `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`;
   the parent directory is created automatically).
-- **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
-  with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
-  Research failures or an absence of usable sources terminate the run as `failed` before
-  human review. OpenAI failures, timeouts, and invalid model output instead produce a
-  visibly labeled source-backed fallback that still reaches review. Provider exception
-  details remain in server logs rather than public status payloads.
+- **Nodes** – `research_planner_node` uses OpenAI to select complementary queries when
+  configured, or a deterministic heuristic plan otherwise. `research_node` executes one
+  Tavily query at a time. `evidence_review_node` checks source count and domain diversity,
+  then loops back for another planned search or advances to `digest_compiler_node`.
+  The loop stops at `LOOPGATE_MAX_RESEARCH_STEPS` (default 2, maximum 5), when evidence
+  is sufficient, or when a follow-up adds no new sources. A failed follow-up retains
+  earlier usable sources; an initial research failure or absence of usable sources remains
+  fatal. The compiler, review gate, and finalizer preserve the existing approval lifecycle.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
   Telegram delivery), `GET /research/{thread_id}`, `GET /health/ready`, and
   `POST /webhook/telegram`. `LOOPGATE_API_KEY` protects research/status with `X-API-Key`;
@@ -49,6 +53,22 @@ pip install -e ".[dev,sqlite-checkpointer]"
 cp .env.example .env
 # Add TAVILY_API_KEY and optionally OpenAI, API-security, and Telegram keys.
 ```
+
+PyTorch is not part of the default runtime. To enable optional local source ranking:
+
+```bash
+pip install -c constraints.txt -e ".[local-ranking]" \
+  --extra-index-url https://download.pytorch.org/whl/cpu
+# Then set LOOPGATE_LOCAL_RANKING=true in .env
+```
+
+The constraints pin the CPU builds verified on Python 3.11, 3.12, and 3.14. The test
+environment used approximately 1.1 GB on disk and 366 MiB peak resident memory.
+
+The ranker hashes lexical features locally and uses PyTorch cosine similarity to order
+up to ten candidates before selecting five. It downloads no model and sends no source
+text to another service. If PyTorch is unavailable or ranking fails, loopgate retains
+provider ordering and continues research.
 
 For a runtime installation using the verified dependency versions:
 
@@ -74,10 +94,11 @@ loopgate resume <thread_id> --decision approve
 loopgate resume <thread_id> --decision reject
 ```
 
-If `OPENAI_API_KEY` is not set (or commented out in `.env`), the compiler skips the
-LLM entirely and assembles the digest from bounded source excerpts. The same fallback
-is used after OpenAI failures, timeouts, or output validation errors, with the reason
-recorded in the digest and run metadata.
+If `OPENAI_API_KEY` is not set (or commented out in `.env`), planning uses deterministic
+query templates and the compiler skips the LLM entirely, assembling the digest from
+bounded source excerpts. The same compiler fallback is used after OpenAI failures,
+timeouts, or output validation errors, with the reason recorded in the digest and run
+metadata. Planning failures likewise fall back to heuristic queries without failing research.
 
 Tavily results are normalized, limited to five HTTP(S) sources, deduplicated by URL,
 and bounded to 4,000 content characters per source. Model output must contain the
@@ -160,10 +181,11 @@ python -m unittest discover -s tests -v
 pytest -q
 ```
 
-Tests cover graph interrupt/resume, CLI lifecycle, API authorization/readiness,
-submission tracking, source normalization, citation validation, fallback synthesis,
-provider failure routing, webhook validation/retries, SQLite persistence, and complete
-multipart Telegram delivery without making live API calls.
+Tests cover graph planning and bounded evidence loops, interrupt/resume, CLI lifecycle,
+API authorization/readiness, submission tracking, source normalization, citation
+validation, optional local ranking and its fallbacks, provider failure routing, webhook
+validation/retries, SQLite persistence, and complete multipart Telegram delivery without
+making live API calls.
 
 Build and smoke-test the distributions with:
 
@@ -181,9 +203,11 @@ See [`.env.example`](.env.example) for the full list:
 
 | Variable | Purpose |
 | --- | --- |
-| `OPENAI_API_KEY` | OpenAI key for digest synthesis |
+| `OPENAI_API_KEY` | OpenAI key for research planning and digest synthesis |
 | `OPENAI_MODEL` | Model name (default `gpt-4o-mini`) |
 | `TAVILY_API_KEY` | Tavily key for web research and API readiness |
+| `LOOPGATE_MAX_RESEARCH_STEPS` | Maximum planned searches per run; default 2, clamped to 1–5 |
+| `LOOPGATE_LOCAL_RANKING` | Opt-in PyTorch query-relevance ranking; default `false` |
 | `LOOPGATE_ENV` | `development` by default; `production` enforces security configuration |
 | `LOOPGATE_API_KEY` | `X-API-Key` required for research/status when configured; required in production |
 | `TELEGRAM_BOT_TOKEN` | Bot that delivers approval prompts |
@@ -198,13 +222,14 @@ See [`.env.example`](.env.example) for the full list:
 src/
   api/main.py         FastAPI app factory + webhook validation
   graph/state.py      GraphState TypedDict
-  graph/nodes.py      research / compiler / review / finalize nodes
-  graph/graph.py      compiled LangGraph with the review interrupt
+  graph/nodes.py      planner / researcher / evidence review / compiler / review / finalize
+  graph/graph.py      bounded research loop with the review interrupt
   pipeline.py         PipelineRunner: start, resume, status
+  utils/ranking.py    Lazy optional PyTorch source ranking
   utils/telegram.py   Telegram Bot API client
   config.py           env-backed Settings
   main.py             CLI (run / status / resume / serve)
 tests/                unit + integration tests with fakes
-constraints.txt       Verified runtime dependency constraints
+constraints.txt       Verified core and optional CPU-ranking constraints
 .github/workflows/    Test, build, and wheel-install CI
 ```

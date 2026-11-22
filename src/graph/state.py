@@ -23,6 +23,15 @@ class GraphState(TypedDict, total=False):
     # Conversation / execution log. ``add_messages`` appends instead of replacing.
     messages: Annotated[list[AnyMessage], add_messages]
 
+    # Ordered search queries selected by the planning agent.
+    research_plan: list[str]
+
+    # Number of planned searches already executed.
+    research_step: int
+
+    # Evidence coverage and latest-pass telemetry used by the loop router.
+    coverage_report: dict[str, Any]
+
     # Normalized, bounded, deduplicated research source records.
     raw_data: list[dict[str, Any]]
 

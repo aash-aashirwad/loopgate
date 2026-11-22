@@ -2,16 +2,17 @@
 
 ## Project overview
 
-loopgate is an asynchronous Python research pipeline that pauses for human approval before finalizing a digest. It uses LangGraph for stateful graph execution and checkpoints, Tavily for web research, optional OpenAI synthesis, FastAPI for HTTP access, and Telegram for review notifications and callbacks.
+loopgate is an asynchronous Python research pipeline that pauses for human approval before finalizing a digest. It uses LangGraph for stateful graph execution and checkpoints, bounded agentic research planning and evidence review, Tavily for web research, optional OpenAI planning/synthesis, optional PyTorch local source ranking, FastAPI for HTTP access, and Telegram for review notifications and callbacks.
 
-The graph short-circuits provider failures and has a terminal review route:
+The graph has a bounded research loop and short-circuits provider failures before review:
 
 ```text
-START -> researcher -> compiler -> [interrupt] review_gate -> finalize -> END
-                           └──────> END on research/compilation error
+START -> planner -> researcher -> evidence_review -> compiler -> [interrupt] review_gate -> finalize -> END
+                     ^               │                  |
+                     └───────────────┘                  └──────> END on research/compilation error
 ```
 
-`researcher` retrieves and normalizes up to five Tavily results. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a bounded source-excerpt fallback when no OpenAI key is configured, OpenAI fails/times out, or model output fails validation. Successful compilation, including fallback, interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research failures or an absence of usable sources instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
+`planner` selects complementary queries with OpenAI or deterministic heuristics. `researcher` executes one query and normalizes/merges up to five Tavily results. `evidence_review` requests another planned search when source coverage is thin, stopping at the configured search bound, sufficient count/domain diversity, or a pass with no new sources. A follow-up provider failure preserves earlier sources; an initial failure remains fatal. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a bounded source-excerpt fallback when no OpenAI key is configured, OpenAI fails/times out, or model output fails validation. Successful compilation, including fallback, interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research failures or an absence of usable sources instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
 
 The CLI and API share `PipelineRunner`; they are not separate pipeline implementations. There is no frontend, external task queue, or separate worker service.
 
@@ -19,7 +20,7 @@ The CLI and API share `PipelineRunner`; they are not separate pipeline implement
 
 ```text
 pyproject.toml              Package metadata, dependencies, extras, console script
-constraints.txt             Verified runtime dependency constraints for deployment
+constraints.txt             Verified core and optional CPU-ranking deployment constraints
 MANIFEST.in                 Includes environment template, license, and constraints in sdists
 README.md                   User setup, API examples, webhook registration, deployment limits
 .env.example                Documented environment template; contains placeholders only
@@ -32,7 +33,8 @@ src/
   api/main.py               FastAPI app factory, routes, Telegram webhook handling
   graph/state.py            GraphState TypedDict and approval types
   graph/graph.py            Graph assembly and review interrupt
-  graph/nodes.py            Research, compilation, review, and finalization nodes
+  graph/nodes.py            Planning, research, evidence review, compilation, review, finalization
+  utils/ranking.py          Optional local source ranking with lazy PyTorch import
   utils/telegram.py         Async Telegram Bot API wrapper
   agents/                   Empty package placeholder; no agents are implemented here
 tests/
@@ -41,6 +43,8 @@ tests/
   test_pipeline.py          Interrupt/resume, decisions, conflicts, no-LLM fallback
   test_failures.py          Provider failures, sanitized errors, fallback recovery
   test_research_quality.py  Source normalization, citations, validation, provider limits
+  test_orchestration.py    Agent planning, bounded loops, coverage, partial failures
+  test_local_ranking.py    Optional PyTorch ranking, stable ordering, graceful fallback
   test_api.py               API wiring, validation, webhook parsing/retries, secrets
   test_checkpointing.py     Checkpointer selection and SQLite restart persistence
   test_telegram.py          Telegram multipart payloads, errors, disabled mode
@@ -52,15 +56,15 @@ The import package is literally named `src`. This is a flat setuptools package d
 ## Runtime architecture and state
 
 - `GraphState` is a `TypedDict` with `total=False`. Nodes return partial updates containing only changed keys.
-- State contains `topic`, `messages`, `raw_data`, `extracted_metrics`, `compiled_digest`, `approval_status`, and `error`.
+- State contains `topic`, `messages`, `research_plan`, `research_step`, `coverage_report`, `raw_data`, `extracted_metrics`, `compiled_digest`, `approval_status`, and `error`.
 - `messages` uses LangGraph's `add_messages` reducer, so message updates append rather than replace the history.
 - `PipelineRunner.start()` creates a new thread, initializes state, drains the graph until the interrupt or failure route, and returns a status snapshot. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires the exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion.
 - Each runner serializes start/resume operations per thread with an `asyncio.Lock`. These locks are process-local.
 - The API reserves accepted submissions under an app-level `asyncio.Lock`, so same-process immediate polls return `running` and simultaneous duplicate IDs conflict before research starts. Pre-checkpoint background exceptions remain visible as `failed`. This registry is process-local and is removed once checkpoint state exists; it is not a durable queue.
 - `PipelineStatus.to_dict()` derives public states `failed`, `awaiting_approval`, `running`, or `completed`, with error state taking precedence over graph next nodes. Unknown threads raise `PipelineNotFound`; resuming anything other than the review interruption raises `PipelineNotAwaitingApproval`.
-- Research failures are logged with details and stored as sanitized public errors in graph state. They terminate before review and do not send Telegram approval prompts. OpenAI failures/timeouts and invalid model output instead select the source-excerpt fallback with `fallback_reason` metadata and no public provider details.
-- Tavily results are normalized to bounded `{title, url, content}` records, restricted to HTTP(S) URLs, deduplicated after fragment removal, and capped at five sources/4,000 content characters each. LLM output must contain the required sections and valid citations. The application appends a deterministic `### Sources` manifest to every reviewable digest.
-- The synchronous Tavily client is called through `asyncio.to_thread` with a 30-second search timeout. OpenAI uses a 60-second timeout and 1,200 completion-token cap; pipeline graph APIs are awaited asynchronously.
+- Research failures are logged with details and stored as sanitized public errors in graph state. Initial failures terminate before review and do not send Telegram approval prompts; follow-up failures preserve existing sources and reach compilation. OpenAI planning failures select heuristic queries. OpenAI synthesis failures/timeouts and invalid model output instead select the source-excerpt fallback with `fallback_reason` metadata and no public provider details.
+- Tavily results are normalized to bounded `{title, url, content}` records, restricted to HTTP(S) URLs, deduplicated after fragment removal, and capped at five sources/4,000 content characters each. The evidence loop runs at most `LOOPGATE_MAX_RESEARCH_STEPS` searches (default 2, clamped to 1–5) and checkpoints its plan, progress, and coverage report. Optional `LOOPGATE_LOCAL_RANKING=true` retrieves ten candidates and applies deterministic hashed lexical vectors with lazy-imported PyTorch cosine similarity before the five-source cap; missing PyTorch or ranking failure preserves provider order. LLM output must contain the required sections and valid citations. The application appends a deterministic `### Sources` manifest to every reviewable digest.
+- The synchronous Tavily client is called through `asyncio.to_thread` with a 30-second search timeout. OpenAI uses a 60-second timeout, a 300-token planning cap, and a 1,200-token synthesis cap; pipeline graph APIs are awaited asynchronously.
 - Telegram digests are split without truncation into ordered messages of at most 4,096 characters, with approval buttons only on the final part. Delivery stops and returns `False` when any part fails; Telegram failures do not crash the pipeline.
 
 ### Checkpointing
@@ -80,8 +84,10 @@ SQLite persistence does not make per-thread locks distributed, and the in-memory
 | `TAVILY_API_KEY` | Required for real research; checked by CLI, readiness, and API submission |
 | `LOOPGATE_ENV` | Defaults to `development`; `production` requires API and webhook secrets |
 | `LOOPGATE_API_KEY` | Compared with `X-API-Key` for research/status; required in production |
-| `OPENAI_API_KEY` | Optional; without it, compilation uses the no-LLM source fallback |
+| `OPENAI_API_KEY` | Optional; without it, planning uses heuristics and compilation uses the no-LLM source fallback |
 | `OPENAI_MODEL` | OpenAI model, default `gpt-4o-mini` |
+| `LOOPGATE_MAX_RESEARCH_STEPS` | Bounded planner/researcher loop; default 2, clamped to 1–5 |
+| `LOOPGATE_LOCAL_RANKING` | Defaults to false; true enables optional local PyTorch ranking |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Both are required to enable Telegram delivery |
 | `TELEGRAM_WEBHOOK_SECRET` | Shared secret compared against `X-Telegram-Bot-Api-Secret-Token` |
 | `LOOPGATE_CHECKPOINT_DB` | Optional SQLite file path; `:memory:` is also handled specially |
@@ -100,7 +106,7 @@ Security rules for changes:
 
 ## Setup, build, and run commands
 
-Python 3.11 or newer is required. The project uses setuptools with the PEP 517 `setuptools.build_meta` backend. `constraints.txt` captures the verified runtime dependency set for constrained deployment installs; `MANIFEST.in` includes it with sdists.
+Python 3.11 or newer is required. The project uses setuptools with the PEP 517 `setuptools.build_meta` backend. `constraints.txt` captures the verified core runtime set and optional CPU-ranking packages for constrained deployment installs; `MANIFEST.in` includes it with sdists.
 
 ```bash
 python -m venv venv
@@ -117,7 +123,15 @@ pip install -e ".[sqlite-checkpointer]"
 pip install -e ".[dev,sqlite-checkpointer]"
 ```
 
-The editable install exposes `loopgate = "src.main:main"`. These forms are equivalent:
+Install optional local ranking separately; PyTorch is never a default dependency and is imported only when ranking is enabled:
+
+```bash
+pip install -c constraints.txt -e ".[local-ranking]" \
+  --extra-index-url https://download.pytorch.org/whl/cpu
+# Set LOOPGATE_LOCAL_RANKING=true to activate it.
+```
+
+The pinned CPU build is verified on Python 3.11, 3.12, and 3.14. The editable install exposes `loopgate = "src.main:main"`. These forms are equivalent:
 
 ```bash
 loopgate run --topic "LangGraph human-in-the-loop patterns"
@@ -165,7 +179,7 @@ pytest -q
 
 Testing conventions:
 
-- Patch collaborators at their use site, for example `src.graph.nodes.TavilyClient`, `src.graph.nodes.ChatOpenAI`, and `src.graph.nodes.get_settings`.
+- Patch collaborators at their use site, for example `src.graph.nodes.TavilyClient`, `src.graph.nodes.ChatOpenAI`, `src.graph.nodes.rank_sources`, and `src.graph.nodes.get_settings`. Stub planning as well as synthesis in failure tests so every graph entry point remains offline. Patch `src.utils.ranking.import_module` for ranker unit tests; no test needs a real PyTorch installation.
 - API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs. Keep the default-wiring regression test that patches `PipelineRunner` construction without injecting a runner. Security tests cover API keys, production requirements, and Telegram chat authorization.
 - CLI tests patch `src.main.PipelineRunner`, capture terminal output, and assert runner cleanup on success and failure.
 - Telegram HTTP tests use `httpx.MockTransport`.
@@ -180,7 +194,7 @@ Testing conventions:
 - Use `logging` in library/runtime code; terminal `print()` output belongs in the CLI. Preserve exception chaining for HTTP/configuration translation and existing domain-specific pipeline errors.
 - Keep the graph asynchronous. Offload blocking provider calls rather than blocking the event loop.
 - When adding state, update `GraphState`, initial state in `PipelineRunner.start()`, affected node updates, status serialization, and tests together. Return partial node updates and respect the `add_messages` reducer.
-- Preserve the interrupt-before-`review_gate` contract for successful compilation and the failure short-circuit before review. Keep `PipelineRunner.start()` create-only, require the exact review interruption on resume, update checkpoint state, and invoke the same thread; do not rerun research or compilation to apply a decision.
-- Preserve graceful degradation: no OpenAI key, OpenAI failure/timeout, or invalid model output selects the visibly labeled source-backed fallback; missing Telegram configuration disables delivery, and Telegram failures do not fail research. Research failures and no usable sources remain fatal.
+- Preserve the bounded `planner -> researcher -> evidence_review` loop and the interrupt-before-`review_gate` contract for successful compilation. Keep the failure short-circuit before review, `PipelineRunner.start()` create-only, the exact review interruption requirement on resume, checkpointed decisions, and same-thread continuation; do not rerun research or compilation to apply a decision.
+- Preserve graceful degradation: no OpenAI key selects heuristic planning and the visibly labeled source-backed compiler fallback; planning or synthesis failures do not expose provider details or fail usable research. Missing Telegram configuration disables delivery, and Telegram failures do not fail research. Initial research failures and no usable sources remain fatal, while follow-up failures preserve earlier evidence. PyTorch belongs only to the `local-ranking` extra, must remain lazy and disabled by default, and its absence or failure must preserve provider ordering.
 - Preserve source integrity: normalize and bound provider results before checkpointing, validate required sections/citation IDs, and append source manifests deterministically. Do not accept model-supplied source URLs as validated provenance or reintroduce silent digest truncation.
 - There is no configured formatter, linter, or type checker. Follow surrounding formatting and verify changes with the relevant unit tests plus the full suite.

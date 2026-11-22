@@ -87,6 +87,8 @@ class PipelineStatus:
             "next": list(self.next),
             "topic": self.values.get("topic"),
             "source_count": len(self.values.get("raw_data") or []),
+            "research_step": self.values.get("research_step", 0),
+            "coverage": self.values.get("coverage_report") or {},
             "error": self.values.get("error"),
         }
         if include_digest:
@@ -152,6 +154,9 @@ class PipelineRunner:
         initial: GraphState = {
             "topic": topic,
             "messages": [HumanMessage(content=f"Research request: {topic}")],
+            "research_plan": [],
+            "research_step": 0,
+            "coverage_report": {},
             "raw_data": [],
             "extracted_metrics": {},
             "compiled_digest": "",

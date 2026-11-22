@@ -26,6 +26,9 @@ sqlite-checkpointer = [
     "langgraph-checkpoint-sqlite>=3.0.0,<4.0",
     "aiosqlite>=0.20.0,<1.0",
 ]
+local-ranking = [
+    "torch>=2.2,<3.0",
+]
 
 [project.scripts]
 loopgate = "src.main:main"

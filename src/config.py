@@ -13,6 +13,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 _PLACEHOLDER_PREFIXES = ("your_", "changeme", "replace_me")
+_DEFAULT_MAX_RESEARCH_STEPS = 2
+_MAX_RESEARCH_STEPS = 5
 
 
 def _clean(value: str | None) -> str | None:
@@ -28,6 +30,18 @@ def _clean(value: str | None) -> str | None:
     return value
 
 
+def _enabled(value: str | None) -> bool:
+    return bool(value and value.strip().lower() in {"1", "true", "yes", "on"})
+
+
+def _bounded_research_steps(value: str | None) -> int:
+    try:
+        steps = int(value) if value is not None else _DEFAULT_MAX_RESEARCH_STEPS
+    except ValueError:
+        return _DEFAULT_MAX_RESEARCH_STEPS
+    return min(max(steps, 1), _MAX_RESEARCH_STEPS)
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Typed view over loopgate's environment variables."""
@@ -35,6 +49,8 @@ class Settings:
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
     tavily_api_key: str | None = None
+    max_research_steps: int = _DEFAULT_MAX_RESEARCH_STEPS
+    local_ranking_enabled: bool = False
 
     api_key: str | None = None
     environment: str = "development"
@@ -64,6 +80,10 @@ def _load_settings() -> Settings:
         openai_api_key=_clean(os.getenv("OPENAI_API_KEY")),
         openai_model=_clean(os.getenv("OPENAI_MODEL")) or "gpt-4o-mini",
         tavily_api_key=_clean(os.getenv("TAVILY_API_KEY")),
+        max_research_steps=_bounded_research_steps(
+            os.getenv("LOOPGATE_MAX_RESEARCH_STEPS")
+        ),
+        local_ranking_enabled=_enabled(os.getenv("LOOPGATE_LOCAL_RANKING")),
         api_key=_clean(os.getenv("LOOPGATE_API_KEY")),
         environment=_clean(os.getenv("LOOPGATE_ENV")) or "development",
         telegram_bot_token=_clean(os.getenv("TELEGRAM_BOT_TOKEN")),

@@ -64,8 +64,11 @@ class FailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self._env_patch = patch.dict(os.environ, {"LOOPGATE_CHECKPOINT_DB": ""})
         self._env_patch.start()
         get_settings.cache_clear()
+        self._chat_patch = patch("src.graph.nodes.ChatOpenAI", _FailingChatOpenAI)
+        self._chat_patch.start()
 
     def tearDown(self) -> None:
+        self._chat_patch.stop()
         self._env_patch.stop()
         get_settings.cache_clear()
 
