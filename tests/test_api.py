@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from src.api.main import create_app, parse_webhook_update
 from src.config import Settings
 from src.pipeline import (
+    PipelineConflict,
     PipelineNotAwaitingApproval,
     PipelineNotFound,
     PipelineStatus,
@@ -19,24 +21,40 @@ SECRET_HEADERS = {"X-Telegram-Bot-Api-Secret-Token": "test-secret"}
 
 
 class FakeRunner:
-    def __init__(self, *, resume_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        resume_error: Exception | None = None,
+        start_error: str | None = None,
+        start_digest: str = "# Digest",
+    ) -> None:
         self.resume_error = resume_error
+        self.start_error = start_error
+        self.start_digest = start_digest
         self.start_calls: list[tuple[str, str | None]] = []
         self.resume_calls: list[tuple[str, str]] = []
+        self.threads: dict[str, PipelineStatus] = {}
+        self.close_calls = 0
 
     async def start(self, topic: str, *, thread_id: str | None = None) -> PipelineStatus:
         self.start_calls.append((topic, thread_id))
-        return PipelineStatus(
-            thread_id=thread_id or "generated",
+        thread_id = thread_id or "generated"
+        if thread_id in self.threads:
+            raise PipelineConflict(f"Thread already exists: {thread_id}")
+        status = PipelineStatus(
+            thread_id=thread_id,
             values={
                 "topic": topic,
                 "approval_status": "pending",
-                "compiled_digest": "# Digest",
+                "compiled_digest": self.start_digest,
                 "raw_data": [{"title": "one"}],
                 "messages": [],
+                "error": self.start_error,
             },
-            next=("review_gate",),
+            next=() if self.start_error else ("review_gate",),
         )
+        self.threads[thread_id] = status
+        return status
 
     async def resume(self, thread_id: str, action: str) -> PipelineStatus:
         self.resume_calls.append((thread_id, action))
@@ -49,13 +67,13 @@ class FakeRunner:
         )
 
     async def status(self, thread_id: str) -> PipelineStatus:
-        if thread_id == "missing":
-            raise PipelineNotFound("Unknown thread: missing")
-        return PipelineStatus(
-            thread_id=thread_id,
-            values={"topic": "topic", "approval_status": "pending"},
-            next=("review_gate",),
-        )
+        try:
+            return self.threads[thread_id]
+        except KeyError as exc:
+            raise PipelineNotFound(f"Unknown thread: {thread_id}") from exc
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
 
 
 class FakeTelegram:
@@ -180,6 +198,22 @@ class WebhookTests(unittest.TestCase):
         self.assertFalse(response.json()["handled"])
         self.assertEqual(response.json()["error"], "not_awaiting_approval")
 
+    def test_transient_resume_failure_is_retryable(self) -> None:
+        client, _, telegram = self._client(
+            runner=FakeRunner(resume_error=RuntimeError("temporary failure"))
+        )
+        response = client.post(
+            "/webhook/telegram",
+            json={"callback_query": {"id": "cq1", "data": "approve:thread-a"}},
+            headers=SECRET_HEADERS,
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("retry later", response.json()["detail"])
+        self.assertEqual(len(telegram.answers), 1)
+        self.assertIn("Please try again", telegram.answers[0][1])
+        self.assertNotIn("no longer awaiting review", telegram.answers[0][1])
+        self.assertEqual(telegram.messages, [])
+
     def test_unrecognized_action_is_ignored(self) -> None:
         client, runner, telegram = self._client()
         response = client.post(
@@ -205,14 +239,86 @@ class WebhookTests(unittest.TestCase):
 
     def test_status_endpoint(self) -> None:
         client, _, _ = self._client()
+        client.post(
+            "/research",
+            json={"topic": "telemetry trends", "thread_id": "thread-a"},
+        )
         response = client.get("/research/thread-a")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "awaiting_approval")
+
+    def test_default_lifespan_runner_handles_start_and_status(self) -> None:
+        default_runner = FakeRunner()
+        telegram = FakeTelegram()
+        with patch("src.api.main.PipelineRunner", return_value=default_runner) as factory:
+            app = create_app(
+                telegram=telegram,  # type: ignore[arg-type]
+                settings=Settings(telegram_webhook_secret="test-secret"),
+            )
+            with TestClient(app) as client:
+                started = client.post(
+                    "/research",
+                    json={"topic": "telemetry trends", "thread_id": "thread-a"},
+                )
+                self.assertEqual(started.status_code, 202)
+                response = client.get("/research/thread-a")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["topic"], "telemetry trends")
+
+        factory.assert_called_once_with()
+        self.assertEqual(default_runner.start_calls, [("telemetry trends", "thread-a")])
+        self.assertEqual(default_runner.close_calls, 1)
+
+    def test_duplicate_thread_id_returns_conflict(self) -> None:
+        client, runner, telegram = self._client()
+        payload = {"topic": "telemetry trends", "thread_id": "thread-a"}
+        first = client.post("/research", json=payload)
+        second = client.post("/research", json=payload)
+
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(len(runner.start_calls), 1)
+        self.assertEqual(len(telegram.digests), 1)
+
+    def test_failed_run_does_not_send_approval_prompt(self) -> None:
+        client, _, telegram = self._client(
+            runner=FakeRunner(start_error="Research search failed.", start_digest="")
+        )
+        response = client.post(
+            "/research",
+            json={"topic": "telemetry trends", "thread_id": "thread-a"},
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(telegram.digests, [])
+
+    def test_empty_digest_does_not_send_approval_prompt(self) -> None:
+        client, _, telegram = self._client(runner=FakeRunner(start_digest=""))
+        response = client.post(
+            "/research",
+            json={"topic": "telemetry trends", "thread_id": "thread-a"},
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(telegram.digests, [])
 
     def test_status_endpoint_missing_thread(self) -> None:
         client, _, _ = self._client()
         response = client.get("/research/missing")
         self.assertEqual(response.status_code, 404)
+
+    def test_whitespace_only_topic_is_rejected(self) -> None:
+        client, runner, _ = self._client()
+        response = client.post("/research", json={"topic": "   "})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(runner.start_calls, [])
+
+    def test_topic_is_trimmed_before_dispatch(self) -> None:
+        client, runner, _ = self._client()
+        response = client.post(
+            "/research",
+            json={"topic": "  telemetry trends  ", "thread_id": "thread-a"},
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(runner.start_calls, [("telemetry trends", "thread-a")])
 
     def test_thread_id_validation(self) -> None:
         client, _, _ = self._client()

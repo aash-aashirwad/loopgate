@@ -4,13 +4,14 @@
 
 loopgate is an asynchronous Python research pipeline that pauses for human approval before finalizing a digest. It uses LangGraph for stateful graph execution and checkpoints, Tavily for web research, optional OpenAI synthesis, FastAPI for HTTP access, and Telegram for review notifications and callbacks.
 
-The graph is linear except for the terminal review route:
+The graph short-circuits provider failures and has a terminal review route:
 
 ```text
 START -> researcher -> compiler -> [interrupt] review_gate -> finalize -> END
+                           └──────> END on research/compilation error
 ```
 
-`researcher` retrieves up to five Tavily results. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a source-quoting fallback when no OpenAI key is configured. Execution interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. `review_gate` records the decision, and decided runs pass through `finalize`.
+`researcher` retrieves up to five Tavily results. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a source-quoting fallback when no OpenAI key is configured. Successful execution interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research or compilation errors instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
 
 The CLI and API share `PipelineRunner`; they are not separate pipeline implementations. There is no frontend, external task queue, or separate worker service.
 
@@ -32,8 +33,9 @@ src/
   utils/telegram.py         Async Telegram Bot API wrapper
   agents/                   Empty package placeholder; no agents are implemented here
 tests/
-  test_pipeline.py          Interrupt/resume, decisions, errors, no-LLM fallback
-  test_api.py               API, validation, webhook parsing, secret checks
+  test_pipeline.py          Interrupt/resume, decisions, conflicts, no-LLM fallback
+  test_failures.py          Provider failures, sanitized errors, failed-run routing
+  test_api.py               API wiring, validation, webhook parsing/retries, secrets
   test_checkpointing.py     Checkpointer selection and SQLite restart persistence
   test_telegram.py          Telegram payloads, truncation, errors, disabled mode
 data/                       Local SQLite data; gitignored
@@ -46,10 +48,10 @@ The import package is literally named `src`. This is a flat setuptools package d
 - `GraphState` is a `TypedDict` with `total=False`. Nodes return partial updates containing only changed keys.
 - State contains `topic`, `messages`, `raw_data`, `extracted_metrics`, `compiled_digest`, `approval_status`, and `error`.
 - `messages` uses LangGraph's `add_messages` reducer, so message updates append rather than replace the history.
-- `PipelineRunner.start()` initializes state, drains the graph until the interrupt, and returns a status snapshot. `resume()` updates the approval decision and drains the same graph thread to completion.
+- `PipelineRunner.start()` creates a new thread, initializes state, drains the graph until the interrupt or failure route, and returns a status snapshot. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires the exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion.
 - Each runner serializes start/resume operations per thread with an `asyncio.Lock`. These locks are process-local.
-- `PipelineStatus.to_dict()` derives public states `awaiting_approval`, `running`, or `completed` from the graph's next nodes. Unknown threads raise `PipelineNotFound`; resuming a non-paused thread raises `PipelineNotAwaitingApproval`.
-- Provider failures in research and compilation are logged and stored in graph state. Telegram delivery failures return `False` rather than crashing the pipeline.
+- `PipelineStatus.to_dict()` derives public states `failed`, `awaiting_approval`, `running`, or `completed`, with error state taking precedence over graph next nodes. Unknown threads raise `PipelineNotFound`; resuming anything other than the review interruption raises `PipelineNotAwaitingApproval`.
+- Provider failures in research and compilation are logged with details and stored as sanitized public errors in graph state. They terminate before review and do not send Telegram approval prompts. Telegram delivery failures return `False` rather than crashing the pipeline.
 - The synchronous Tavily client is called through `asyncio.to_thread`; OpenAI and pipeline graph APIs are awaited asynchronously.
 
 ### Checkpointing
@@ -124,9 +126,9 @@ API surface:
 
 - `GET /` lists endpoints.
 - `GET /health` reports service and Telegram configuration status.
-- `POST /research` accepts a topic of 3–500 characters plus an optional thread ID, returns HTTP 202, and schedules research with FastAPI `BackgroundTasks`.
-- `GET /research/{thread_id}` returns checkpoint status; `include_digest` and `include_messages` query flags control optional fields.
-- `POST /webhook/telegram` accepts Telegram callback queries. For local testing it also accepts `{"thread_id": "...", "action": "approve"}` (or `reject`).
+- `POST /research` accepts a topic of 3–500 characters after trimming plus an optional thread ID, returns HTTP 202, and schedules research with FastAPI `BackgroundTasks`. Existing thread IDs return HTTP 409; the runner remains the final create-only guard against races.
+- `GET /research/{thread_id}` uses the lifespan runner and returns checkpoint status; `include_digest` and `include_messages` query flags control optional fields.
+- `POST /webhook/telegram` accepts Telegram callback queries. For local testing it also accepts `{"thread_id": "...", "action": "approve"}` (or `reject`). Unknown/already-decided callbacks remain HTTP 200; unexpected resume failures return HTTP 503 and ask the operator to retry.
 
 See `README.md` for request examples and Telegram `setWebhook` registration. Runtime packaging is limited to the Python package; no Dockerfile, docker-compose file, process-manager configuration, CI workflow, or automated deployment process is present. API background work is in-process, and durable production-like use requires explicitly enabling SQLite and deploying the webhook behind a reachable HTTPS endpoint.
 
@@ -153,7 +155,7 @@ pytest -q
 Testing conventions:
 
 - Patch collaborators at their use site, for example `src.graph.nodes.TavilyClient`, `src.graph.nodes.ChatOpenAI`, and `src.graph.nodes.get_settings`.
-- API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs.
+- API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs. Keep the default-wiring regression test that patches `PipelineRunner` construction without injecting a runner.
 - Telegram HTTP tests use `httpx.MockTransport`.
 - Pipeline tests force `LOOPGATE_CHECKPOINT_DB` empty and clear the settings cache to avoid leaking developer configuration into tests.
 - SQLite tests use temporary directories and close connections. They are skipped when the optional SQLite extra is unavailable; install that extra when changing checkpoint behavior so those tests actually execute.
@@ -166,6 +168,6 @@ Testing conventions:
 - Use `logging` in library/runtime code; terminal `print()` output belongs in the CLI. Preserve exception chaining for HTTP/configuration translation and existing domain-specific pipeline errors.
 - Keep the graph asynchronous. Offload blocking provider calls rather than blocking the event loop.
 - When adding state, update `GraphState`, initial state in `PipelineRunner.start()`, affected node updates, status serialization, and tests together. Return partial node updates and respect the `add_messages` reducer.
-- Preserve the interrupt-before-`review_gate` contract. Resume by updating checkpoint state and invoking the same thread; do not rerun research or compilation to apply a decision.
+- Preserve the interrupt-before-`review_gate` contract for successful compilation and the failure short-circuit before review. Keep `PipelineRunner.start()` create-only, require the exact review interruption on resume, update checkpoint state, and invoke the same thread; do not rerun research or compilation to apply a decision.
 - Preserve graceful degradation: no OpenAI key selects the source-backed fallback, missing Telegram configuration disables delivery, and Telegram failures do not fail research.
 - There is no configured formatter, linter, or type checker. Follow surrounding formatting and verify changes with the relevant unit tests plus the full suite.

@@ -63,12 +63,12 @@ async def research_node(state: GraphState) -> dict[str, Any]:
                 f"Research node collected {len(raw_results)} sources for '{topic}'."
             ),
         }
-    except Exception as exc:  # pragma: no cover - depends on external service
+    except Exception:  # pragma: no cover - depends on external service
         logger.exception("Research search failed")
         return {
-            "error": f"Research search failed: {exc}",
+            "error": "Research search failed. Check server logs for details.",
             "approval_status": "pending",
-            **_message(f"Research node failed: {exc}"),
+            **_message("Research node failed during the provider search."),
         }
 
 
@@ -138,6 +138,9 @@ async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
     raw_data = state.get("raw_data") or []
     topic = state.get("topic") or "General Research"
 
+    if state.get("error"):
+        return _message("Digest compiler skipped because research failed.")
+
     if not raw_data:
         return {
             "compiled_digest": "",
@@ -184,12 +187,19 @@ Raw Data Telemetry:
             "error": None,
             **_message("Digest compiler synthesized the research into Markdown."),
         }
-    except Exception as exc:  # pragma: no cover - depends on external service
+    except Exception:  # pragma: no cover - depends on external service
         logger.exception("Digest compilation failed")
         return {
-            "error": f"Digest compilation failed: {exc}",
-            **_message(f"Digest compiler failed: {exc}"),
+            "error": "Digest compilation failed. Check server logs for details.",
+            **_message("Digest compiler failed during model synthesis."),
         }
+
+
+def route_after_compilation(state: GraphState) -> str:
+    """Allow only successfully compiled research to reach human review."""
+    if state.get("error"):
+        return "failed"
+    return "review"
 
 
 async def review_gate_node(state: GraphState) -> dict[str, Any]:

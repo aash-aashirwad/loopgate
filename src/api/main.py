@@ -10,10 +10,11 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.config import Settings, get_settings
 from src.pipeline import (
+    PipelineConflict,
     PipelineNotFound,
     PipelineNotAwaitingApproval,
     PipelineRunner,
@@ -35,6 +36,14 @@ class ResearchRequest(BaseModel):
         max_length=48,
         pattern=r"^[A-Za-z0-9_-]+$",
     )
+
+    @field_validator("topic")
+    @classmethod
+    def normalize_topic(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 3:
+            raise ValueError("topic must contain at least 3 non-whitespace characters")
+        return normalized
 
 
 @dataclass(slots=True)
@@ -107,16 +116,22 @@ def create_app(
     async def _run_research(thread_id: str, topic: str) -> None:
         try:
             status = await app.state.runner.start(topic, thread_id=thread_id)
+        except PipelineConflict:
+            logger.warning("Research thread already exists: %s", thread_id)
+            return
         except Exception:
             logger.exception("Research run failed for thread %s", thread_id)
             return
 
-        if not status.is_pending:
+        if status.values.get("error") or not status.is_pending:
             logger.warning(
                 "Thread %s stopped before the review gate: %s",
                 thread_id,
                 status.values.get("error"),
             )
+            return
+        if not status.digest:
+            logger.warning("Thread %s has no digest to review", thread_id)
             return
 
         delivered = await telegram.send_digest(
@@ -211,6 +226,15 @@ def create_app(
         payload: ResearchRequest, background_tasks: BackgroundTasks
     ) -> dict[str, Any]:
         thread_id = payload.thread_id or uuid4().hex
+        try:
+            await app.state.runner.status(thread_id)
+        except PipelineNotFound:
+            pass
+        else:
+            raise HTTPException(
+                status_code=409, detail=f"Thread already exists: {thread_id}"
+            )
+
         background_tasks.add_task(_run_research, thread_id, payload.topic)
         return {
             "thread_id": thread_id,
@@ -225,7 +249,7 @@ def create_app(
         include_messages: bool = Query(default=True),
     ) -> dict[str, Any]:
         try:
-            status = await runner.status(thread_id)
+            status = await app.state.runner.status(thread_id)
         except PipelineNotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return status.to_dict(
@@ -262,6 +286,16 @@ def create_app(
             return {"ok": True, "handled": False, "error": "unrecognized_action"}
 
         result = await _apply_decision(action)
+
+        if not result.get("ok"):
+            if callback_id:
+                await telegram.answer_callback_query(
+                    callback_id,
+                    text="Temporary failure while applying the decision. Please try again.",
+                )
+            raise HTTPException(
+                status_code=503, detail="Failed to resume the research run; retry later."
+            )
 
         if callback_id:
             decision = "Approved" if action.action == "approve" else "Rejected"

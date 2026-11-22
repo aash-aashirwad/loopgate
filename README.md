@@ -8,24 +8,27 @@ the graph from a persisted state.
 
 ```text
 START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_gate]
-                                                         │
-                                                    approve/reject
-                                                         │
-                                                       review_gate
-                                                         │
-                                                        finalize
-                                                         │
-                                                        END
+                                   │                            │
+                                   │                       approve/reject
+                                   │                            │
+                                   └────────> END on error    review_gate
+                                                                │
+                                                               finalize
+                                                                │
+                                                               END
 ```
 
 - **State** – `GraphState` tracks the topic, messages, scraped results, compiled digest,
-  and `approval_status` (`pending` | `approved` | `rejected`).
+  `approval_status` (`pending` | `approved` | `rejected`), and any provider error.
+  Public run states are `running`, `awaiting_approval`, `completed`, and `failed`.
 - **Checkpoints** – in-process `MemorySaver` by default; set `LOOPGATE_CHECKPOINT_DB`
   to a SQLite file path and every `PipelineRunner` (CLI and API) uses a durable
   `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`;
   the parent directory is created automatically).
 - **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
   with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
+  Research or compilation errors terminate the run as `failed` before human review;
+  provider exception details remain in server logs rather than public status payloads.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
   Telegram delivery), `GET /research/{thread_id}`, and `POST /webhook/telegram`
   (validates `X-Telegram-Bot-Api-Secret-Token` when configured).
@@ -72,11 +75,17 @@ curl -X POST http://localhost:8000/research \
   -d '{"topic": "LangGraph human-in-the-loop patterns"}'
 ```
 
+Topics are trimmed before execution. Thread IDs are create-only: submitting an existing
+ID returns HTTP 409 instead of rerunning research or replacing its review state.
+
 Check status / digest:
 
 ```bash
 curl http://localhost:8000/research/<thread_id>
 ```
+
+Failed or empty runs do not produce Telegram approval prompts. Only a run paused at
+`review_gate` can be resumed.
 
 Resume from Telegram or a test webhook:
 
@@ -88,6 +97,8 @@ curl -X POST http://localhost:8000/webhook/telegram \
 ```
 
 You can also POST `{"thread_id": "...", "action": "approve"}` for local testing.
+Duplicate or already-decided callbacks remain harmless; transient resume failures return
+HTTP 503 so Telegram can retry instead of acknowledging a decision that was not applied.
 
 ### Telegram webhook registration
 
@@ -109,8 +120,9 @@ python -m unittest discover -s tests -v
 pytest -q
 ```
 
-Tests cover the graph interrupt/resume flow, the webhook parser, and the CLI config
-guardrails without making live API calls.
+Tests cover graph interrupt/resume, lifecycle conflicts, provider failure routing,
+production API wiring, webhook validation/retries, SQLite persistence, and Telegram
+payloads without making live API calls.
 
 ## Environment variables
 

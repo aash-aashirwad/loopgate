@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from langgraph.checkpoint.memory import MemorySaver
+
 from src.config import get_settings
+from src.graph.graph import build_graph
 from src.pipeline import (
+    PipelineConflict,
     PipelineNotAwaitingApproval,
     PipelineNotFound,
     PipelineRunner,
+    PipelineStatus,
 )
 
 
@@ -128,6 +134,67 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("### Technical Telemetry", status.digest)
         self.assertIn("[1]", status.digest)
         self.assertFalse(status.values["extracted_metrics"]["llm_synthesis"])
+
+    async def test_start_rejects_existing_paused_thread(self) -> None:
+        runner = PipelineRunner()
+        paused = await runner.start("telemetry trends", thread_id="thread-a")
+
+        with self.assertRaises(PipelineConflict):
+            await runner.start("different topic", thread_id="thread-a")
+
+        current = await runner.status("thread-a")
+        self.assertEqual(current.values["topic"], "telemetry trends")
+        self.assertEqual(current.digest, paused.digest)
+        self.assertEqual(current.values["raw_data"], paused.values["raw_data"])
+
+    async def test_start_rejects_completed_thread(self) -> None:
+        runner = PipelineRunner()
+        paused = await runner.start("telemetry trends", thread_id="thread-a")
+        await runner.resume("thread-a", "approve")
+
+        with self.assertRaises(PipelineConflict):
+            await runner.start("different topic", thread_id="thread-a")
+
+        current = await runner.status("thread-a")
+        self.assertEqual(current.values["topic"], "telemetry trends")
+        self.assertEqual(current.approval_status, "approved")
+
+    async def test_concurrent_starts_create_one_thread(self) -> None:
+        runner = PipelineRunner()
+        results = await asyncio.gather(
+            runner.start("telemetry trends", thread_id="thread-a"),
+            runner.start("different topic", thread_id="thread-a"),
+            return_exceptions=True,
+        )
+
+        self.assertEqual(
+            sum(isinstance(result, PipelineConflict) for result in results), 1
+        )
+        self.assertEqual(sum(isinstance(result, PipelineStatus) for result in results), 1)
+        self.assertEqual(len((await runner.status("thread-a")).values["raw_data"]), 2)
+
+    async def test_resume_requires_review_gate(self) -> None:
+        checkpointer = MemorySaver()
+        graph = build_graph(checkpointer, interrupt_before=("compiler",))
+        runner = PipelineRunner(checkpointer=checkpointer, graph=graph)
+        paused = await runner.start("telemetry trends", thread_id="thread-a")
+        self.assertEqual(paused.next, ("compiler",))
+
+        with self.assertRaises(PipelineNotAwaitingApproval):
+            await runner.resume("thread-a", "approve")
+
+        current = await runner.status("thread-a")
+        self.assertEqual(current.next, ("compiler",))
+        self.assertEqual(current.approval_status, "pending")
+        self.assertEqual(current.digest, "")
+
+    def test_error_state_is_failed_even_if_next_nodes_remain(self) -> None:
+        status = PipelineStatus(
+            thread_id="thread-a",
+            values={"error": "provider failed"},
+            next=("researcher",),
+        )
+        self.assertEqual(status.to_dict()["status"], "failed")
 
     async def test_unknown_thread_raises(self) -> None:
         runner = PipelineRunner()

@@ -13,6 +13,7 @@ from src.graph.nodes import (
     finalize_node,
     research_node,
     review_gate_node,
+    route_after_compilation,
     route_after_review,
 )
 from src.graph.state import GraphState
@@ -29,6 +30,7 @@ def build_graph(
     Execution order::
 
         START -> researcher -> compiler -> [INTERRUPT] review_gate -> finalize -> END
+                                   └──────> END on research/compilation failure
 
     The graph halts *before* ``review_gate``. A caller can inspect the compiled
     digest, persist a decision with ``aupdate_state``, then resume with
@@ -43,7 +45,11 @@ def build_graph(
 
     workflow.add_edge(START, "researcher")
     workflow.add_edge("researcher", "compiler")
-    workflow.add_edge("compiler", REVIEW_NODE)
+    workflow.add_conditional_edges(
+        "compiler",
+        route_after_compilation,
+        {"review": REVIEW_NODE, "failed": END},
+    )
     workflow.add_conditional_edges(
         REVIEW_NODE,
         route_after_review,
