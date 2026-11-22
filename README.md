@@ -27,8 +27,10 @@ START -> researcher (Tavily) -> compiler (OpenAI) -> [INTERRUPT before review_ga
   the parent directory is created automatically).
 - **Nodes** – `research_node` queries Tavily, `digest_compiler_node` synthesizes sources
   with `ChatOpenAI`, `review_gate_node` records the decision, `finalize_node` closes the run.
-  Research or compilation errors terminate the run as `failed` before human review;
-  provider exception details remain in server logs rather than public status payloads.
+  Research failures or an absence of usable sources terminate the run as `failed` before
+  human review. OpenAI failures, timeouts, and invalid model output instead produce a
+  visibly labeled source-backed fallback that still reaches review. Provider exception
+  details remain in server logs rather than public status payloads.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
   Telegram delivery), `GET /research/{thread_id}`, and `POST /webhook/telegram`
   (validates `X-Telegram-Bot-Api-Secret-Token` when configured).
@@ -57,8 +59,14 @@ The CLI prints the digest in the terminal and pauses until you type `approve` or
 `reject` (or pass `--decision approve`). Telegram delivery is handled by the API path.
 
 If `OPENAI_API_KEY` is not set (or commented out in `.env`), the compiler skips the
-LLM entirely and assembles the digest strictly from the crawled sources — no
-hallucinated content, run completes as usual.
+LLM entirely and assembles the digest from bounded source excerpts. The same fallback
+is used after OpenAI failures, timeouts, or output validation errors, with the reason
+recorded in the digest and run metadata.
+
+Tavily results are normalized, limited to five HTTP(S) sources, deduplicated by URL,
+and bounded to 4,000 content characters per source. Model output must contain the
+required sections and valid inline citations. Every reviewable digest ends with an
+application-generated `### Sources` manifest mapping citation numbers to source URLs.
 
 ### FastAPI server
 
@@ -85,7 +93,9 @@ curl http://localhost:8000/research/<thread_id>
 ```
 
 Failed or empty runs do not produce Telegram approval prompts. Only a run paused at
-`review_gate` can be resumed.
+`review_gate` can be resumed. Digests longer than Telegram's 4,096-character message
+limit are delivered as ordered parts without truncation; approval buttons appear only
+on the final part.
 
 Resume from Telegram or a test webhook:
 
@@ -120,9 +130,10 @@ python -m unittest discover -s tests -v
 pytest -q
 ```
 
-Tests cover graph interrupt/resume, lifecycle conflicts, provider failure routing,
-production API wiring, webhook validation/retries, SQLite persistence, and Telegram
-payloads without making live API calls.
+Tests cover graph interrupt/resume, lifecycle conflicts, source normalization,
+citation validation, fallback synthesis, provider failure routing, production API
+wiring, webhook validation/retries, SQLite persistence, and complete multipart
+Telegram delivery without making live API calls.
 
 ## Environment variables
 

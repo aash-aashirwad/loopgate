@@ -11,7 +11,7 @@ START -> researcher -> compiler -> [interrupt] review_gate -> finalize -> END
                            └──────> END on research/compilation error
 ```
 
-`researcher` retrieves up to five Tavily results. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a source-quoting fallback when no OpenAI key is configured. Successful execution interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research or compilation errors instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
+`researcher` retrieves and normalizes up to five Tavily results. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a bounded source-excerpt fallback when no OpenAI key is configured, OpenAI fails/times out, or model output fails validation. Successful compilation, including fallback, interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research failures or an absence of usable sources instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
 
 The CLI and API share `PipelineRunner`; they are not separate pipeline implementations. There is no frontend, external task queue, or separate worker service.
 
@@ -34,10 +34,11 @@ src/
   agents/                   Empty package placeholder; no agents are implemented here
 tests/
   test_pipeline.py          Interrupt/resume, decisions, conflicts, no-LLM fallback
-  test_failures.py          Provider failures, sanitized errors, failed-run routing
+  test_failures.py          Provider failures, sanitized errors, fallback recovery
+  test_research_quality.py  Source normalization, citations, validation, provider limits
   test_api.py               API wiring, validation, webhook parsing/retries, secrets
   test_checkpointing.py     Checkpointer selection and SQLite restart persistence
-  test_telegram.py          Telegram payloads, truncation, errors, disabled mode
+  test_telegram.py          Telegram multipart payloads, errors, disabled mode
 data/                       Local SQLite data; gitignored
 ```
 
@@ -51,8 +52,10 @@ The import package is literally named `src`. This is a flat setuptools package d
 - `PipelineRunner.start()` creates a new thread, initializes state, drains the graph until the interrupt or failure route, and returns a status snapshot. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires the exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion.
 - Each runner serializes start/resume operations per thread with an `asyncio.Lock`. These locks are process-local.
 - `PipelineStatus.to_dict()` derives public states `failed`, `awaiting_approval`, `running`, or `completed`, with error state taking precedence over graph next nodes. Unknown threads raise `PipelineNotFound`; resuming anything other than the review interruption raises `PipelineNotAwaitingApproval`.
-- Provider failures in research and compilation are logged with details and stored as sanitized public errors in graph state. They terminate before review and do not send Telegram approval prompts. Telegram delivery failures return `False` rather than crashing the pipeline.
-- The synchronous Tavily client is called through `asyncio.to_thread`; OpenAI and pipeline graph APIs are awaited asynchronously.
+- Research failures are logged with details and stored as sanitized public errors in graph state. They terminate before review and do not send Telegram approval prompts. OpenAI failures/timeouts and invalid model output instead select the source-excerpt fallback with `fallback_reason` metadata and no public provider details.
+- Tavily results are normalized to bounded `{title, url, content}` records, restricted to HTTP(S) URLs, deduplicated after fragment removal, and capped at five sources/4,000 content characters each. LLM output must contain the required sections and valid citations. The application appends a deterministic `### Sources` manifest to every reviewable digest.
+- The synchronous Tavily client is called through `asyncio.to_thread` with a 30-second search timeout. OpenAI uses a 60-second timeout and 1,200 completion-token cap; pipeline graph APIs are awaited asynchronously.
+- Telegram digests are split without truncation into ordered messages of at most 4,096 characters, with approval buttons only on the final part. Delivery stops and returns `False` when any part fails; Telegram failures do not crash the pipeline.
 
 ### Checkpointing
 
@@ -83,7 +86,7 @@ Security rules for changes:
 - Secret comparison uses `secrets.compare_digest`; preserve constant-time comparison when changing validation.
 - The research endpoints have no authentication layer. Bind development servers locally unless access control is supplied externally.
 - API-created thread IDs are limited to 48 characters and `[A-Za-z0-9_-]+`. Telegram callback data is `approve:<thread_id>` or `reject:<thread_id>` and must remain within 64 characters as enforced by the client.
-- Telegram messages are capped at 4,096 characters. LLM prompt source content is capped at 4,000 characters per result.
+- Telegram messages are capped at 4,096 characters; long digests use lossless multipart delivery rather than truncation. Source content is capped at 4,000 characters per result in checkpoints and LLM prompts.
 - Checkpoints can contain source text, prompts/messages, digests, and errors; protect the database accordingly.
 - Tests must continue to use fakes or mock transports, never real API keys or live provider calls.
 
@@ -169,5 +172,6 @@ Testing conventions:
 - Keep the graph asynchronous. Offload blocking provider calls rather than blocking the event loop.
 - When adding state, update `GraphState`, initial state in `PipelineRunner.start()`, affected node updates, status serialization, and tests together. Return partial node updates and respect the `add_messages` reducer.
 - Preserve the interrupt-before-`review_gate` contract for successful compilation and the failure short-circuit before review. Keep `PipelineRunner.start()` create-only, require the exact review interruption on resume, update checkpoint state, and invoke the same thread; do not rerun research or compilation to apply a decision.
-- Preserve graceful degradation: no OpenAI key selects the source-backed fallback, missing Telegram configuration disables delivery, and Telegram failures do not fail research.
+- Preserve graceful degradation: no OpenAI key, OpenAI failure/timeout, or invalid model output selects the visibly labeled source-backed fallback; missing Telegram configuration disables delivery, and Telegram failures do not fail research. Research failures and no usable sources remain fatal.
+- Preserve source integrity: normalize and bound provider results before checkpointing, validate required sections/citation IDs, and append source manifests deterministically. Do not accept model-supplied source URLs as validated provenance or reintroduce silent digest truncation.
 - There is no configured formatter, linter, or type checker. Follow surrounding formatting and verify changes with the relevant unit tests plus the full suite.

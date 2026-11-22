@@ -45,7 +45,13 @@ class _FakeChatOpenAI:
         pass
 
     async def ainvoke(self, _prompt: str):
-        return SimpleNamespace(content="# Digest\nPersisted.")
+        return SimpleNamespace(
+            content=(
+                "# Digest\n\n### Technical Telemetry\nPersisted [1].\n\n"
+                "### Core Narrative\nState survives [1].\n\n"
+                "### Extracted Key Metrics\n- Sources: 1 [1]."
+            )
+        )
 
 
 _FAKE_NODE_SETTINGS = SimpleNamespace(

@@ -22,6 +22,21 @@ def _truncate(text: str, limit: int) -> str:
     return text[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _split_text(text: str, limit: int) -> list[str]:
+    """Split without dropping text, preferring newline boundaries."""
+    if not text:
+        return [""]
+    parts: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        newline = remaining.rfind("\n", 0, limit + 1)
+        split_at = newline + 1 if newline >= limit // 2 else limit
+        parts.append(remaining[:split_at])
+        remaining = remaining[split_at:]
+    parts.append(remaining)
+    return parts
+
+
 class TelegramClient:
     """Small wrapper around the Telegram Bot API.
 
@@ -54,7 +69,7 @@ class TelegramClient:
         return bool(self.bot_token and self.chat_id)
 
     async def send_digest(self, *, thread_id: str, topic: str, digest: str) -> bool:
-        """Send the compiled digest with Approve / Reject inline buttons."""
+        """Send the complete digest, with approval buttons on the final part."""
         if not self.enabled:
             logger.info("Telegram is not configured; skipping digest delivery.")
             return False
@@ -73,15 +88,21 @@ class TelegramClient:
             f"{body}"
         )
 
-        return await self.send_message(
-            _truncate(text, MAX_MESSAGE_LENGTH),
-            reply_markup={
-                "inline_keyboard": [
-                    [{"text": "✅ Approve", "callback_data": approve}],
-                    [{"text": "❌ Reject", "callback_data": reject}],
-                ]
-            },
-        )
+        reply_markup = {
+            "inline_keyboard": [
+                [{"text": "✅ Approve", "callback_data": approve}],
+                [{"text": "❌ Reject", "callback_data": reject}],
+            ]
+        }
+        parts = _split_text(text, MAX_MESSAGE_LENGTH)
+        for index, part in enumerate(parts):
+            delivered = await self.send_message(
+                part,
+                reply_markup=reply_markup if index == len(parts) - 1 else None,
+            )
+            if not delivered:
+                return False
+        return True
 
     async def send_message(
         self,

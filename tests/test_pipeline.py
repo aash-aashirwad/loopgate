@@ -43,7 +43,12 @@ class _FakeTavilyClient:
 
 
 class _FakeResponse:
-    content = "# Digest\n\n### Technical Telemetry\nTelemetry improved by 12% [1]."
+    content = (
+        "# Digest\n\n"
+        "### Technical Telemetry\nTelemetry improved by 12% [1].\n\n"
+        "### Core Narrative\nTelemetry improved [1].\n\n"
+        "### Extracted Key Metrics\n- Improvement: 12% [1]."
+    )
 
 
 class _FakeChatOpenAI:
@@ -91,6 +96,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.approval_status, "pending")
         self.assertEqual(status.values["error"], None)
         self.assertIn("Digest", status.digest)
+        self.assertIn("### Sources", status.digest)
+        self.assertTrue(status.values["extracted_metrics"]["llm_synthesis"])
         self.assertEqual(len(status.values["raw_data"]), 2)
 
     async def test_approve_resumes_to_completion(self) -> None:

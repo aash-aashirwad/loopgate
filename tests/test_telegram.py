@@ -28,14 +28,47 @@ class TelegramClientTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(sent)
-        self.assertEqual(len(requests), 1)
-        self.assertIn("/bottoken/sendMessage", str(requests[0].url))
-        payload = json.loads(requests[0].content)
-        self.assertEqual(payload["chat_id"], "chat")
-        self.assertLessEqual(len(payload["text"]), MAX_MESSAGE_LENGTH)
-        buttons = payload["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(requests), 2)
+        payloads = [json.loads(request.content) for request in requests]
+        self.assertTrue(
+            all("/bottoken/sendMessage" in str(request.url) for request in requests)
+        )
+        self.assertTrue(all(payload["chat_id"] == "chat" for payload in payloads))
+        self.assertTrue(
+            all(len(payload["text"]) <= MAX_MESSAGE_LENGTH for payload in payloads)
+        )
+        reconstructed = "".join(payload["text"] for payload in payloads)
+        self.assertEqual(
+            reconstructed,
+            "📊 loopgate research digest\n"
+            "Topic: telemetry\n"
+            "Thread: thread-a\n\n" + "x" * 5_000,
+        )
+        self.assertNotIn("reply_markup", payloads[0])
+        buttons = payloads[-1]["reply_markup"]["inline_keyboard"]
         self.assertEqual(buttons[0][0]["callback_data"], "approve:thread-a")
         self.assertEqual(buttons[1][0]["callback_data"], "reject:thread-a")
+
+    async def test_multipart_delivery_stops_after_a_failed_part(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) == 2:
+                return httpx.Response(400, json={"ok": False})
+            return httpx.Response(200, json={"ok": True})
+
+        client = TelegramClient(
+            bot_token="token",
+            chat_id="chat",
+            transport=httpx.MockTransport(handler),
+        )
+        sent = await client.send_digest(
+            thread_id="thread-a", topic="telemetry", digest="x" * 9_000
+        )
+
+        self.assertFalse(sent)
+        self.assertEqual(len(requests), 2)
 
     async def test_answer_callback_query(self) -> None:
         requests: list[httpx.Request] = []

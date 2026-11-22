@@ -122,7 +122,7 @@ class FailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PipelineNotAwaitingApproval):
             await runner.resume("no-results", "approve")
 
-    async def test_openai_exception_fails_without_exposing_details(self) -> None:
+    async def test_openai_exception_uses_sanitized_source_fallback(self) -> None:
         with patch(
             "src.graph.nodes.get_settings", return_value=_settings()
         ), patch(
@@ -131,15 +131,19 @@ class FailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             runner = PipelineRunner()
             status = await runner.start("failure handling", thread_id="model-error")
 
-        await self._assert_failed_before_review(status)
+        self.assertTrue(status.is_pending)
+        self.assertEqual(status.next, ("review_gate",))
+        self.assertIsNone(status.values["error"])
         self.assertEqual(len(status.values["raw_data"]), 1)
         self.assertEqual(
-            status.values["error"],
-            "Digest compilation failed. Check server logs for details.",
+            status.values["extracted_metrics"]["fallback_reason"], "openai_error"
         )
+        self.assertIn("### Sources", status.digest)
+        self.assertIn("https://example.test/checkpoints", status.digest)
         self.assertNotIn("private", str(status.to_dict()))
-        with self.assertRaises(PipelineNotAwaitingApproval):
-            await runner.resume("model-error", "approve")
+
+        completed = await runner.resume("model-error", "approve")
+        self.assertEqual(completed.approval_status, "approved")
 
 
 if __name__ == "__main__":

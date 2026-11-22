@@ -23,7 +23,7 @@ class GraphState(TypedDict, total=False):
     # Conversation / execution log. ``add_messages`` appends instead of replacing.
     messages: Annotated[list[AnyMessage], add_messages]
 
-    # Raw, unstructured results returned by the search provider.
+    # Normalized, bounded, deduplicated research source records.
     raw_data: list[dict[str, Any]]
 
     # Structured metadata derived from the research pass.
