@@ -15,6 +15,7 @@ from src.checkpointing import build_checkpointer
 from src.config import get_settings
 from src.graph.graph import FAILURE_NODE, REVIEW_NODE, build_graph
 from src.graph.state import GraphState
+from src.utils.observability import get_observability
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +136,7 @@ class PipelineRunner:
                 logger.debug("Checkpointer connection closed")
             except Exception:
                 logger.debug("Checkpointer close skipped", exc_info=True)
+        await asyncio.to_thread(get_observability().flush)
 
     async def _drain(self, input_state: GraphState | None, thread_id: str) -> None:
         async for _ in self.graph.astream(
@@ -167,26 +169,41 @@ class PipelineRunner:
             "error": None,
         }
 
-        async with self._lock(thread_id):
-            snapshot = await self.graph.aget_state(self._config(thread_id))
-            if snapshot.values:
-                raise PipelineConflict(f"Thread already exists: {thread_id}")
-            try:
-                async with asyncio.timeout(get_settings().run_deadline_seconds):
-                    await self._drain(initial, thread_id)
-            except TimeoutError:
-                logger.error("Research run exceeded the overall deadline: %s", thread_id)
-                await self.graph.aupdate_state(
-                    self._config(thread_id),
-                    {
-                        "compiled_digest": "",
-                        "approval_status": "pending",
-                        "error": "Research run exceeded the overall deadline.",
-                    },
-                    as_node=FAILURE_NODE,
-                )
+        with get_observability().observation(
+            name="loopgate.research",
+            input={"topic": topic},
+            metadata={"thread_id": thread_id},
+        ) as observation:
+            async with self._lock(thread_id):
+                snapshot = await self.graph.aget_state(self._config(thread_id))
+                if snapshot.values:
+                    raise PipelineConflict(f"Thread already exists: {thread_id}")
+                try:
+                    async with asyncio.timeout(get_settings().run_deadline_seconds):
+                        await self._drain(initial, thread_id)
+                except TimeoutError:
+                    logger.error("Research run exceeded the overall deadline: %s", thread_id)
+                    await self.graph.aupdate_state(
+                        self._config(thread_id),
+                        {
+                            "compiled_digest": "",
+                            "approval_status": "pending",
+                            "error": "Research run exceeded the overall deadline.",
+                        },
+                        as_node=FAILURE_NODE,
+                    )
 
-        return await self.status(thread_id)
+            status = await self.status(thread_id)
+            observation.update(
+                output={
+                    "status": status.to_dict(
+                        include_digest=False, include_messages=False
+                    )["status"],
+                    "source_count": len(status.values.get("raw_data") or []),
+                    "error": status.values.get("error"),
+                }
+            )
+            return status
 
     async def resume(self, thread_id: str, action: str) -> PipelineStatus:
         """Apply a human decision and continue the graph to completion."""
@@ -198,21 +215,35 @@ class PipelineRunner:
         else:
             raise ValueError("action must be 'approve' or 'reject'")
 
-        async with self._lock(thread_id):
-            snapshot = await self.graph.aget_state(self._config(thread_id))
-            if not snapshot.values:
-                raise PipelineNotFound(f"Unknown thread: {thread_id}")
-            if snapshot.values.get("error") or tuple(snapshot.next) != (REVIEW_NODE,):
-                raise PipelineNotAwaitingApproval(
-                    f"Thread {thread_id} is not waiting for approval."
+        with get_observability().observation(
+            name="loopgate.review",
+            input={"thread_id": thread_id, "decision": decision},
+            metadata={"thread_id": thread_id},
+        ) as observation:
+            async with self._lock(thread_id):
+                snapshot = await self.graph.aget_state(self._config(thread_id))
+                if not snapshot.values:
+                    raise PipelineNotFound(f"Unknown thread: {thread_id}")
+                if snapshot.values.get("error") or tuple(snapshot.next) != (REVIEW_NODE,):
+                    raise PipelineNotAwaitingApproval(
+                        f"Thread {thread_id} is not waiting for approval."
+                    )
+
+                await self.graph.aupdate_state(
+                    self._config(thread_id), {"approval_status": decision}
                 )
+                await self._drain(None, thread_id)
 
-            await self.graph.aupdate_state(
-                self._config(thread_id), {"approval_status": decision}
+            status = await self.status(thread_id)
+            observation.update(
+                output={
+                    "status": status.to_dict(
+                        include_digest=False, include_messages=False
+                    )["status"],
+                    "approval_status": status.approval_status,
+                }
             )
-            await self._drain(None, thread_id)
-
-        return await self.status(thread_id)
+            return status
 
     async def status(self, thread_id: str) -> PipelineStatus:
         """Return the current checkpoint snapshot for ``thread_id``."""

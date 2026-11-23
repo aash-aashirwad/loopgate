@@ -60,6 +60,8 @@ class Settings:
 
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
+    ollama_base_url: str | None = None
+    ollama_model: str | None = None
     tavily_api_key: str | None = None
     max_research_steps: int = _DEFAULT_MAX_RESEARCH_STEPS
     run_deadline_seconds: float = _DEFAULT_RUN_DEADLINE_SECONDS
@@ -92,6 +94,11 @@ def _load_settings() -> Settings:
     return Settings(
         openai_api_key=_clean(os.getenv("OPENAI_API_KEY")),
         openai_model=_clean(os.getenv("OPENAI_MODEL")) or "gpt-4o-mini",
+        ollama_base_url=(
+            _clean(os.getenv("OLLAMA_BASE_URL")) or ""
+        ).rstrip("/")
+        or None,
+        ollama_model=_clean(os.getenv("OLLAMA_MODEL")),
         tavily_api_key=_clean(os.getenv("TAVILY_API_KEY")),
         max_research_steps=_bounded_research_steps(
             os.getenv("LOOPGATE_MAX_RESEARCH_STEPS")

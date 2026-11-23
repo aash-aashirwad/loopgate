@@ -58,6 +58,21 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.max_research_steps, 5)
         self.assertTrue(settings.local_ranking_enabled)
 
+    def test_loads_optional_ollama_configuration(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_BASE_URL": "http://127.0.0.1:11434/",
+                "OLLAMA_MODEL": "qwen3:4b",
+            },
+            clear=True,
+        ):
+            get_settings.cache_clear()
+            settings = get_settings()
+
+        self.assertEqual(settings.ollama_base_url, "http://127.0.0.1:11434")
+        self.assertEqual(settings.ollama_model, "qwen3:4b")
+
     def test_run_deadline_is_typed_and_positive(self) -> None:
         with patch.dict(
             os.environ, {"LOOPGATE_RUN_DEADLINE_SECONDS": "12.5"}, clear=True

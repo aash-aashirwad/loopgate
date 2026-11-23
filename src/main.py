@@ -96,10 +96,18 @@ async def _run(topic: str, thread_id: str | None, decision: str | None) -> int:
         )
         return 1
     if not settings.openai_api_key:
-        print(
-            "ℹ OPENAI_API_KEY not set -- digest will use the no-LLM fallback.",
-            file=sys.stderr,
-        )
+        if getattr(settings, "ollama_base_url", None) and getattr(
+            settings, "ollama_model", None
+        ):
+            print(
+                f"ℹ Using local Ollama model {settings.ollama_model} for synthesis.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "ℹ No model provider configured -- digest will use the no-LLM fallback.",
+                file=sys.stderr,
+            )
 
     runner = PipelineRunner()
     try:

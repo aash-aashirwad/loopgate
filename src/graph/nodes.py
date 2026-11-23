@@ -16,6 +16,8 @@ from tavily import TavilyClient
 
 from src.config import get_settings
 from src.graph.state import GraphState
+from src.utils.observability import get_observability, traced_node
+from src.utils.ollama import OllamaChatClient
 from src.utils.ranking import rank_sources
 
 logger = logging.getLogger(__name__)
@@ -44,7 +46,7 @@ def _message(text: str) -> dict[str, list[AIMessage]]:
     return {"messages": [AIMessage(content=text)]}
 
 
-def _openai_token_usage(response: Any) -> dict[str, int]:
+def _token_usage(response: Any) -> dict[str, int]:
     raw_usage: dict[str, Any] = {}
     metadata = getattr(response, "response_metadata", None)
     if isinstance(metadata, dict) and isinstance(metadata.get("token_usage"), dict):
@@ -110,38 +112,94 @@ def _telemetry_update(
 
 
 async def _provider_request(
-    state: GraphState, provider: str, operation: str, call: Any
+    state: GraphState,
+    provider: str,
+    operation: str,
+    call: Any,
+    *,
+    model: str | None = None,
 ) -> tuple[Any, Exception | None, dict[str, Any]]:
-    started = monotonic()
-    try:
-        response = await call
-    except Exception as exc:
+    with get_observability().observation(
+        name=f"loopgate.provider.{provider}.{operation}",
+        as_type="generation",
+        input={"operation": operation},
+        model=model,
+    ) as observation:
+        started = monotonic()
+        try:
+            response = await call
+        except Exception as exc:
+            latency_ms = round(max(0.0, (monotonic() - started) * 1_000), 3)
+            observation.update(
+                output={"status": "error"}, metadata={"latency_ms": latency_ms}
+            )
+            return (
+                None,
+                exc,
+                _telemetry_update(
+                    state,
+                    provider=provider,
+                    operation=operation,
+                    latency_ms=latency_ms,
+                    status="error",
+                ),
+            )
+
         latency_ms = round(max(0.0, (monotonic() - started) * 1_000), 3)
+        token_usage = _token_usage(response) if provider in {"openai", "ollama"} else None
+        usage_details = None
+        if token_usage:
+            usage_details = {
+                "input": token_usage.get("input_tokens", 0),
+                "output": token_usage.get("output_tokens", 0),
+                "total": token_usage.get("total_tokens", 0),
+            }
+        observation.update(
+            output={"status": "success"},
+            metadata={"latency_ms": latency_ms},
+            usage_details=usage_details,
+        )
         return (
+            response,
             None,
-            exc,
             _telemetry_update(
                 state,
                 provider=provider,
                 operation=operation,
                 latency_ms=latency_ms,
-                status="error",
+                status="success",
+                token_usage=token_usage,
             ),
         )
 
-    latency_ms = round(max(0.0, (monotonic() - started) * 1_000), 3)
-    token_usage = _openai_token_usage(response) if provider == "openai" else None
-    return (
-        response,
-        None,
-        _telemetry_update(
-            state,
-            provider=provider,
-            operation=operation,
-            latency_ms=latency_ms,
-            status="success",
-            token_usage=token_usage,
-        ),
+
+def _model_provider(settings: Any) -> str | None:
+    if settings.openai_api_key:
+        return "openai"
+    if getattr(settings, "ollama_base_url", None) and getattr(
+        settings, "ollama_model", None
+    ):
+        return "ollama"
+    return None
+
+
+def _model_client(
+    settings: Any, provider: str, *, temperature: float, max_tokens: int
+) -> Any:
+    if provider == "openai":
+        return ChatOpenAI(
+            model=settings.openai_model,
+            temperature=temperature,
+            api_key=settings.openai_api_key,
+            timeout=_OPENAI_TIMEOUT_SECONDS,
+            max_completion_tokens=max_tokens,
+        )
+    return OllamaChatClient(
+        base_url=settings.ollama_base_url,
+        model=settings.ollama_model,
+        temperature=temperature,
+        timeout=_OPENAI_TIMEOUT_SECONDS,
+        max_completion_tokens=max_tokens,
     )
 
 
@@ -172,12 +230,14 @@ def _normalize_research_plan(value: Any, max_steps: int) -> list[str]:
     return queries
 
 
+@traced_node("planner")
 async def research_planner_node(state: GraphState) -> dict[str, Any]:
     """Plan a bounded set of complementary searches, with a heuristic fallback."""
     topic = (state.get("topic") or "").strip()
     settings = get_settings()
     max_steps = min(max(int(getattr(settings, "max_research_steps", 2)), 1), 5)
     fallback = _fallback_research_plan(topic, max_steps) if topic else []
+    provider = _model_provider(settings)
 
     def _planned_update(
         queries: list[str], mode: str, telemetry: dict[str, Any] | None = None
@@ -197,7 +257,7 @@ async def research_planner_node(state: GraphState) -> dict[str, Any]:
             update["provider_telemetry"] = telemetry
         return update
 
-    if not topic or not settings.openai_api_key or not settings.tavily_api_key:
+    if not topic or provider is None or not settings.tavily_api_key:
         return _planned_update(fallback, "heuristic")
 
     prompt = f"""You are the research planning agent for loopgate.
@@ -210,19 +270,22 @@ query directly relevant to the topic and return only JSON in this exact shape:
 Operator topic (JSON data): {json.dumps(topic)}
 """
     try:
-        llm = ChatOpenAI(
-            model=settings.openai_model,
+        llm = _model_client(
+            settings,
+            provider,
             temperature=0,
-            api_key=settings.openai_api_key,
-            timeout=_OPENAI_TIMEOUT_SECONDS,
-            max_completion_tokens=_OPENAI_MAX_PLANNING_TOKENS,
+            max_tokens=_OPENAI_MAX_PLANNING_TOKENS,
         )
     except Exception:  # pragma: no cover - depends on external service
         logger.exception("Research planning setup failed; using heuristic plan")
         return _planned_update(fallback, "heuristic")
 
     response, request_error, telemetry = await _provider_request(
-        state, "openai", "planning", llm.ainvoke(prompt)
+        state,
+        provider,
+        "planning",
+        llm.ainvoke(prompt),
+        model=settings.openai_model if provider == "openai" else settings.ollama_model,
     )
     if request_error is not None:
         logger.error(
@@ -235,7 +298,7 @@ Operator topic (JSON data): {json.dumps(topic)}
         if isinstance(content, str):
             plan = _normalize_research_plan(json.loads(content), max_steps)
             if plan:
-                return _planned_update(plan, "openai", telemetry)
+                return _planned_update(plan, provider, telemetry)
     except (json.JSONDecodeError, TypeError, ValueError):
         logger.warning("Research planner returned invalid JSON; using heuristic plan")
     else:
@@ -243,6 +306,7 @@ Operator topic (JSON data): {json.dumps(topic)}
     return _planned_update(fallback, "heuristic", telemetry)
 
 
+@traced_node("researcher")
 async def research_node(state: GraphState) -> dict[str, Any]:
     """Execute one planned search and merge new evidence into checkpointed state."""
     topic = (state.get("topic") or "").strip()
@@ -467,6 +531,7 @@ def _append_source_manifest(content: str, raw_data: list[dict[str, Any]]) -> str
     return f"{content.rstrip()}\n\n{_source_manifest(raw_data)}"
 
 
+@traced_node("evidence_review")
 async def evidence_review_node(state: GraphState) -> dict[str, Any]:
     """Evaluate evidence diversity and request another bounded search when useful."""
     raw_data = state.get("raw_data") or []
@@ -529,15 +594,17 @@ def _compile_from_sources(
     *,
     fallback_reason: str,
     provider_telemetry: dict[str, Any] | None = None,
+    model_provider: str | None = None,
 ) -> dict[str, Any]:
     """Build a reviewable digest from bounded source excerpts without an LLM."""
     topic = state.get("topic") or "General Research"
     raw_data = state.get("raw_data") or []
     reasons = {
-        "openai_not_configured": "OPENAI_API_KEY is not configured",
+        "openai_not_configured": "neither OpenAI nor Ollama is configured",
         "openai_error": "OpenAI synthesis failed or timed out",
+        "ollama_error": "Ollama synthesis failed or timed out",
         "invalid_model_output": (
-            "OpenAI output did not pass citation and section validation"
+            "model output did not pass citation and section validation"
         ),
     }
     reason = reasons.get(fallback_reason, "model synthesis is unavailable")
@@ -576,6 +643,7 @@ def _compile_from_sources(
             "research_steps": state.get("research_step", 0),
             "coverage_status": (state.get("coverage_report") or {}).get("status"),
             "llm_synthesis": False,
+            "model_provider": model_provider,
             "fallback_reason": fallback_reason,
         },
         "error": None,
@@ -599,6 +667,7 @@ def _is_valid_model_digest(content: str, source_count: int) -> bool:
     return bool(citations) and all(1 <= citation <= source_count for citation in citations)
 
 
+@traced_node("compiler")
 async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
     """Synthesize validated sources, degrading to source excerpts when needed."""
     raw_data = state.get("raw_data") or []
@@ -615,7 +684,8 @@ async def digest_compiler_node(state: GraphState) -> dict[str, Any]:
         }
 
     settings = get_settings()
-    if not settings.openai_api_key:
+    provider = _model_provider(settings)
+    if provider is None:
         return _compile_from_sources(state, fallback_reason="openai_not_configured")
 
     prompt = f"""You are an advanced intelligence synthesis engine for the project 'loopgate'.
@@ -638,19 +708,24 @@ Source records (JSON data):
 """
 
     try:
-        llm = ChatOpenAI(
-            model=settings.openai_model,
+        llm = _model_client(
+            settings,
+            provider,
             temperature=0.2,
-            api_key=settings.openai_api_key,
-            timeout=_OPENAI_TIMEOUT_SECONDS,
-            max_completion_tokens=_OPENAI_MAX_COMPLETION_TOKENS,
+            max_tokens=_OPENAI_MAX_COMPLETION_TOKENS,
         )
     except Exception:  # pragma: no cover - depends on external service
         logger.exception("Digest compilation setup failed; using source fallback")
-        return _compile_from_sources(state, fallback_reason="openai_error")
+        return _compile_from_sources(
+            state, fallback_reason=f"{provider}_error", model_provider=provider
+        )
 
     response, request_error, telemetry = await _provider_request(
-        state, "openai", "synthesis", llm.ainvoke(prompt)
+        state,
+        provider,
+        "synthesis",
+        llm.ainvoke(prompt),
+        model=settings.openai_model if provider == "openai" else settings.ollama_model,
     )
     if request_error is not None:
         logger.error(
@@ -658,8 +733,9 @@ Source records (JSON data):
         )
         return _compile_from_sources(
             state,
-            fallback_reason="openai_error",
+            fallback_reason=f"{provider}_error",
             provider_telemetry=telemetry,
+            model_provider=provider,
         )
 
     content = getattr(response, "content", None)
@@ -670,6 +746,7 @@ Source records (JSON data):
             state,
             fallback_reason="invalid_model_output",
             provider_telemetry=telemetry,
+            model_provider=provider,
         )
 
     return {
@@ -679,6 +756,7 @@ Source records (JSON data):
             "research_steps": state.get("research_step", 0),
             "coverage_status": (state.get("coverage_report") or {}).get("status"),
             "llm_synthesis": True,
+            "model_provider": provider,
             "fallback_reason": None,
         },
         "provider_telemetry": telemetry,
@@ -694,11 +772,13 @@ def route_after_compilation(state: GraphState) -> str:
     return "review"
 
 
+@traced_node("failure")
 async def failure_node(state: GraphState) -> dict[str, Any]:
     """Record a terminal failure without entering the human review gate."""
     return _message("Run terminated before human review.")
 
 
+@traced_node("review_gate")
 async def review_gate_node(state: GraphState) -> dict[str, Any]:
     """Run after the interrupt; records which human decision was applied."""
     status = state.get("approval_status", "pending")
@@ -716,6 +796,7 @@ async def review_gate_node(state: GraphState) -> dict[str, Any]:
     }
 
 
+@traced_node("finalize")
 async def finalize_node(state: GraphState) -> dict[str, Any]:
     """Terminal node that records the outcome of the human review."""
     if state.get("approval_status") == "approved":

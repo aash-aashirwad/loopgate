@@ -29,6 +29,9 @@ sqlite-checkpointer = [
 local-ranking = [
     "torch>=2.2,<3.0",
 ]
+observability = [
+    "langfuse>=4.0,<6.0",
+]
 
 [project.scripts]
 loopgate = "src.main:main"
