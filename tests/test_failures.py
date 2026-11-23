@@ -104,6 +104,10 @@ class FailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "Research search failed. Check server logs for details.",
         )
         self.assertNotIn("private", str(status.to_dict()))
+        tavily = status.values["provider_telemetry"]["tavily"]
+        self.assertEqual(tavily["request_count"], 1)
+        self.assertEqual(tavily["last_status"], "error")
+        self.assertEqual(tavily["requests"][0]["status"], "error")
         self.assertTrue(
             any(
                 "skipped because research failed" in message.content
@@ -144,6 +148,14 @@ class FailureLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("### Sources", status.digest)
         self.assertIn("https://example.test/checkpoints", status.digest)
         self.assertNotIn("private", str(status.to_dict()))
+        telemetry = status.values["provider_telemetry"]
+        self.assertEqual(telemetry["tavily"]["last_status"], "success")
+        self.assertEqual(telemetry["openai"]["request_count"], 2)
+        self.assertEqual(telemetry["openai"]["last_status"], "error")
+        self.assertEqual(
+            [call["status"] for call in telemetry["openai"]["requests"]],
+            ["error", "error"],
+        )
 
         completed = await runner.resume("model-error", "approve")
         self.assertEqual(completed.approval_status, "approved")

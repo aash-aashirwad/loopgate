@@ -58,6 +58,23 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.max_research_steps, 5)
         self.assertTrue(settings.local_ranking_enabled)
 
+    def test_run_deadline_is_typed_and_positive(self) -> None:
+        with patch.dict(
+            os.environ, {"LOOPGATE_RUN_DEADLINE_SECONDS": "12.5"}, clear=True
+        ):
+            get_settings.cache_clear()
+            settings = get_settings()
+
+        self.assertEqual(settings.run_deadline_seconds, 12.5)
+
+    def test_invalid_run_deadlines_use_safe_default(self) -> None:
+        for value in ("not-a-number", "0", "-1", "nan", "inf"):
+            with self.subTest(value=value), patch.dict(
+                os.environ, {"LOOPGATE_RUN_DEADLINE_SECONDS": value}, clear=True
+            ):
+                get_settings.cache_clear()
+                self.assertEqual(get_settings().run_deadline_seconds, 300.0)
+
     def test_invalid_research_controls_use_safe_defaults(self) -> None:
         with patch.dict(
             os.environ,

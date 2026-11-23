@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
 
 from dotenv import load_dotenv
 
@@ -15,6 +16,7 @@ load_dotenv()
 _PLACEHOLDER_PREFIXES = ("your_", "changeme", "replace_me")
 _DEFAULT_MAX_RESEARCH_STEPS = 2
 _MAX_RESEARCH_STEPS = 5
+_DEFAULT_RUN_DEADLINE_SECONDS = 300.0
 
 
 def _clean(value: str | None) -> str | None:
@@ -42,6 +44,16 @@ def _bounded_research_steps(value: str | None) -> int:
     return min(max(steps, 1), _MAX_RESEARCH_STEPS)
 
 
+def _run_deadline_seconds(value: str | None) -> float:
+    try:
+        seconds = float(value) if value is not None else _DEFAULT_RUN_DEADLINE_SECONDS
+    except ValueError:
+        return _DEFAULT_RUN_DEADLINE_SECONDS
+    if not isfinite(seconds) or seconds <= 0:
+        return _DEFAULT_RUN_DEADLINE_SECONDS
+    return seconds
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Typed view over loopgate's environment variables."""
@@ -50,6 +62,7 @@ class Settings:
     openai_model: str = "gpt-4o-mini"
     tavily_api_key: str | None = None
     max_research_steps: int = _DEFAULT_MAX_RESEARCH_STEPS
+    run_deadline_seconds: float = _DEFAULT_RUN_DEADLINE_SECONDS
     local_ranking_enabled: bool = False
 
     api_key: str | None = None
@@ -82,6 +95,9 @@ def _load_settings() -> Settings:
         tavily_api_key=_clean(os.getenv("TAVILY_API_KEY")),
         max_research_steps=_bounded_research_steps(
             os.getenv("LOOPGATE_MAX_RESEARCH_STEPS")
+        ),
+        run_deadline_seconds=_run_deadline_seconds(
+            os.getenv("LOOPGATE_RUN_DEADLINE_SECONDS")
         ),
         local_ranking_enabled=_enabled(os.getenv("LOOPGATE_LOCAL_RANKING")),
         api_key=_clean(os.getenv("LOOPGATE_API_KEY")),

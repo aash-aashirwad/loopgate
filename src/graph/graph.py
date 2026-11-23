@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from src.graph.nodes import (
     digest_compiler_node,
     evidence_review_node,
+    failure_node,
     finalize_node,
     research_node,
     research_planner_node,
@@ -22,6 +23,7 @@ from src.graph.nodes import (
 from src.graph.state import GraphState
 
 REVIEW_NODE: Final = "review_gate"
+FAILURE_NODE: Final = "failure"
 DEFAULT_INTERRUPT_BEFORE: Final[tuple[str, ...]] = (REVIEW_NODE,)
 
 
@@ -38,7 +40,7 @@ def build_graph(
                                                     [INTERRUPT] review_gate
                                                                       │
                                                                    finalize
-        Research and compilation failures route to END before human review.
+        Research and compilation failures route through failure to END before review.
 
     The graph halts *before* ``review_gate``. A caller can inspect the compiled
     digest, persist a decision with ``aupdate_state``, then resume with
@@ -50,6 +52,7 @@ def build_graph(
     workflow.add_node("researcher", research_node)
     workflow.add_node("evidence_review", evidence_review_node)
     workflow.add_node("compiler", digest_compiler_node)
+    workflow.add_node(FAILURE_NODE, failure_node)
     workflow.add_node(REVIEW_NODE, review_gate_node)
     workflow.add_node("finalize", finalize_node)
 
@@ -64,8 +67,9 @@ def build_graph(
     workflow.add_conditional_edges(
         "compiler",
         route_after_compilation,
-        {"review": REVIEW_NODE, "failed": END},
+        {"review": REVIEW_NODE, "failed": FAILURE_NODE},
     )
+    workflow.add_edge(FAILURE_NODE, END)
     workflow.add_conditional_edges(
         REVIEW_NODE,
         route_after_review,

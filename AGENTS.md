@@ -9,10 +9,10 @@ The graph has a bounded research loop and short-circuits provider failures befor
 ```text
 START -> planner -> researcher -> evidence_review -> compiler -> [interrupt] review_gate -> finalize -> END
                      ^               │                  |
-                     └───────────────┘                  └──────> END on research/compilation error
+                     └───────────────┘                  └──────> failure -> END on research/compilation error
 ```
 
-`planner` selects complementary queries with OpenAI or deterministic heuristics. `researcher` executes one query and normalizes/merges up to five Tavily results. `evidence_review` requests another planned search when source coverage is thin, stopping at the configured search bound, sufficient count/domain diversity, or a pass with no new sources. A follow-up provider failure preserves earlier sources; an initial failure remains fatal. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a bounded source-excerpt fallback when no OpenAI key is configured, OpenAI fails/times out, or model output fails validation. Successful compilation, including fallback, interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research failures or an absence of usable sources instead terminate with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
+`planner` selects complementary queries with OpenAI or deterministic heuristics. `researcher` executes one query and normalizes/merges up to five Tavily results. `evidence_review` requests another planned search when source coverage is thin, stopping at the configured search bound, sufficient count/domain diversity, or a pass with no new sources. A follow-up provider failure preserves earlier sources; an initial failure remains fatal. `compiler` creates a Markdown digest with `ChatOpenAI`, or uses a bounded source-excerpt fallback when no OpenAI key is configured, OpenAI fails/times out, or model output fails validation. Successful compilation, including fallback, interrupts **before** `review_gate`; a caller writes an `approved` or `rejected` decision to checkpointed state and resumes the same thread. Research failures, an absence of usable sources, or overall deadline expiry instead terminate through `failure` with public status `failed` and never send an approval prompt. `review_gate` records the decision, and decided runs pass through `finalize`.
 
 The CLI and API share `PipelineRunner`; they are not separate pipeline implementations. There is no frontend, external task queue, or separate worker service.
 
@@ -33,7 +33,7 @@ src/
   api/main.py               FastAPI app factory, routes, Telegram webhook handling
   graph/state.py            GraphState TypedDict and approval types
   graph/graph.py            Graph assembly and review interrupt
-  graph/nodes.py            Planning, research, evidence review, compilation, review, finalization
+  graph/nodes.py            Planning, research, evidence review, compilation, failure, review, finalization
   utils/ranking.py          Optional local source ranking with lazy PyTorch import
   utils/telegram.py         Async Telegram Bot API wrapper
   agents/                   Empty package placeholder; no agents are implemented here
@@ -56,15 +56,16 @@ The import package is literally named `src`. This is a flat setuptools package d
 ## Runtime architecture and state
 
 - `GraphState` is a `TypedDict` with `total=False`. Nodes return partial updates containing only changed keys.
-- State contains `topic`, `messages`, `research_plan`, `research_step`, `coverage_report`, `raw_data`, `extracted_metrics`, `compiled_digest`, `approval_status`, and `error`.
+- State contains `topic`, `messages`, `research_plan`, `research_step`, `coverage_report`, `raw_data`, `extracted_metrics`, `provider_telemetry`, `compiled_digest`, `approval_status`, and `error`.
 - `messages` uses LangGraph's `add_messages` reducer, so message updates append rather than replace the history.
-- `PipelineRunner.start()` creates a new thread, initializes state, drains the graph until the interrupt or failure route, and returns a status snapshot. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires the exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion.
+- `PipelineRunner.start()` creates a new thread, initializes state, and drains the graph until the interrupt or failure route under `LOOPGATE_RUN_DEADLINE_SECONDS` (default 300). Deadline expiry writes a sanitized error through the terminal `failure` node, clears any digest, and cannot be resumed. Existing thread IDs raise `PipelineConflict`; start is create-only, including under concurrent calls. `resume()` requires an error-free exact `review_gate` interruption, updates the approval decision, and drains the same graph thread to completion. The deadline excludes time spent waiting for review.
 - Each runner serializes start/resume operations per thread with an `asyncio.Lock`. These locks are process-local.
 - The API reserves accepted submissions under an app-level `asyncio.Lock`, so same-process immediate polls return `running` and simultaneous duplicate IDs conflict before research starts. Pre-checkpoint background exceptions remain visible as `failed`. This registry is process-local and is removed once checkpoint state exists; it is not a durable queue.
 - `PipelineStatus.to_dict()` derives public states `failed`, `awaiting_approval`, `running`, or `completed`, with error state taking precedence over graph next nodes. Unknown threads raise `PipelineNotFound`; resuming anything other than the review interruption raises `PipelineNotAwaitingApproval`.
 - Research failures are logged with details and stored as sanitized public errors in graph state. Initial failures terminate before review and do not send Telegram approval prompts; follow-up failures preserve existing sources and reach compilation. OpenAI planning failures select heuristic queries. OpenAI synthesis failures/timeouts and invalid model output instead select the source-excerpt fallback with `fallback_reason` metadata and no public provider details.
 - Tavily results are normalized to bounded `{title, url, content}` records, restricted to HTTP(S) URLs, deduplicated after fragment removal, and capped at five sources/4,000 content characters each. The evidence loop runs at most `LOOPGATE_MAX_RESEARCH_STEPS` searches (default 2, clamped to 1–5) and checkpoints its plan, progress, and coverage report. Optional `LOOPGATE_LOCAL_RANKING=true` retrieves ten candidates and applies deterministic hashed lexical vectors with lazy-imported PyTorch cosine similarity before the five-source cap; missing PyTorch or ranking failure preserves provider order. LLM output must contain the required sections and valid citations. The application appends a deterministic `### Sources` manifest to every reviewable digest.
 - The synchronous Tavily client is called through `asyncio.to_thread` with a 30-second search timeout. OpenAI uses a 60-second timeout, a 300-token planning cap, and a 1,200-token synthesis cap; pipeline graph APIs are awaited asynchronously.
+- `provider_telemetry` records per-provider request counts, individual/cumulative millisecond latency, last operation/status, and normalized OpenAI token usage when supplied. The bounded request history contains only sanitized operation/timing/status/token fields, never prompts, source content, credentials, or provider exception details. `PipelineStatus.to_dict()` exposes it as `provider_telemetry`, including after SQLite restart.
 - Telegram digests are split without truncation into ordered messages of at most 4,096 characters, with approval buttons only on the final part. Delivery stops and returns `False` when any part fails; Telegram failures do not crash the pipeline.
 
 ### Checkpointing
@@ -87,6 +88,7 @@ SQLite persistence does not make per-thread locks distributed, and the in-memory
 | `OPENAI_API_KEY` | Optional; without it, planning uses heuristics and compilation uses the no-LLM source fallback |
 | `OPENAI_MODEL` | OpenAI model, default `gpt-4o-mini` |
 | `LOOPGATE_MAX_RESEARCH_STEPS` | Bounded planner/researcher loop; default 2, clamped to 1–5 |
+| `LOOPGATE_RUN_DEADLINE_SECONDS` | Positive finite overall graph-execution deadline; default 300 seconds, excluding review wait time |
 | `LOOPGATE_LOCAL_RANKING` | Defaults to false; true enables optional local PyTorch ranking |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Both are required to enable Telegram delivery |
 | `TELEGRAM_WEBHOOK_SECRET` | Shared secret compared against `X-Telegram-Bot-Api-Secret-Token` |
@@ -152,7 +154,7 @@ API surface:
 - `GET /` lists endpoints.
 - `GET /health` is liveness; `GET /health/ready` reports Tavily readiness and returns 503 when unconfigured.
 - `POST /research` accepts a topic of 3–500 characters after trimming plus an optional thread ID, returns HTTP 202, and schedules research with FastAPI `BackgroundTasks`. Missing Tavily configuration returns 503. Existing or reserved thread IDs return HTTP 409; the app reservation and runner create-only guard handle same-process races.
-- `GET /research/{thread_id}` uses the lifespan runner and returns checkpoint or accepted-submission status; `include_digest` and `include_messages` query flags control optional fields. Research/status routes require `X-API-Key` when `LOOPGATE_API_KEY` is configured.
+- `GET /research/{thread_id}` uses the lifespan runner and returns checkpoint or accepted-submission status, including sanitized `provider_telemetry`; `include_digest` and `include_messages` query flags control optional fields. Research/status routes require `X-API-Key` when `LOOPGATE_API_KEY` is configured.
 - `POST /webhook/telegram` accepts Telegram callback queries. For local testing it also accepts `{"thread_id": "...", "action": "approve"}` (or `reject`). Unknown/already-decided callbacks remain HTTP 200; unexpected resume failures return HTTP 503 and ask the operator to retry.
 
 See `README.md` for request examples and Telegram `setWebhook` registration. Runtime packaging is limited to the Python package; no Dockerfile, docker-compose file, process-manager configuration, or automated deployment process is present. GitHub Actions tests Python 3.11/3.12 and builds/installs the wheel. API background work and accepted-submission tracking are in-process; supported production-like use is one worker with explicit SQLite, persistent storage, backups, and an HTTPS webhook endpoint.
@@ -183,7 +185,7 @@ Testing conventions:
 - API tests inject fake runners and Telegram clients through `create_app()` and use FastAPI `TestClient` as a context manager so lifespan cleanup runs. Keep the default-wiring regression test that patches `PipelineRunner` construction without injecting a runner. Security tests cover API keys, production requirements, and Telegram chat authorization.
 - CLI tests patch `src.main.PipelineRunner`, capture terminal output, and assert runner cleanup on success and failure.
 - Telegram HTTP tests use `httpx.MockTransport`.
-- Pipeline tests force `LOOPGATE_CHECKPOINT_DB` empty and clear the settings cache to avoid leaking developer configuration into tests.
+- Pipeline tests force `LOOPGATE_CHECKPOINT_DB` empty and clear the settings cache to avoid leaking developer configuration into tests. Patch `src.pipeline.get_settings` for short deadline tests and `src.graph.nodes.get_settings` for provider selection.
 - SQLite tests use temporary directories and close connections. They are skipped when the optional SQLite extra is unavailable; install that extra when changing checkpoint behavior so those tests actually execute.
 - Add regression coverage near the affected module and preserve the no-network test suite.
 

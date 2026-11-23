@@ -56,6 +56,21 @@ class FakeRunner:
                 "compiled_digest": self.start_digest,
                 "raw_data": [{"title": "one"}],
                 "messages": [],
+                "provider_telemetry": {
+                    "tavily": {
+                        "request_count": 1,
+                        "total_latency_ms": 1.25,
+                        "last_operation": "search",
+                        "last_status": "success",
+                        "requests": [
+                            {
+                                "operation": "search",
+                                "latency_ms": 1.25,
+                                "status": "success",
+                            }
+                        ],
+                    }
+                },
                 "error": self.start_error,
             },
             next=() if self.start_error else ("review_gate",),
@@ -344,6 +359,9 @@ class WebhookTests(unittest.TestCase):
         response = client.get("/research/thread-a")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "awaiting_approval")
+        self.assertEqual(
+            response.json()["provider_telemetry"]["tavily"]["request_count"], 1
+        )
 
     def test_default_lifespan_runner_handles_start_and_status(self) -> None:
         default_runner = FakeRunner()
@@ -389,6 +407,7 @@ class WebhookTests(unittest.TestCase):
             "source_count": 0,
             "research_step": 0,
             "coverage": {},
+            "provider_telemetry": {},
             "error": None,
             "digest": "",
             "messages": [],
@@ -401,6 +420,7 @@ class WebhookTests(unittest.TestCase):
 
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.json()["status"], "running")
+        self.assertEqual(status.json()["provider_telemetry"], {})
         self.assertEqual(duplicate.status_code, 409)
         self.assertEqual(runner.start_calls, [])
 

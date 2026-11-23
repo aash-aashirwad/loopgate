@@ -38,6 +38,9 @@ class GraphState(TypedDict, total=False):
     # Structured metadata derived from the research pass.
     extracted_metrics: dict[str, Any]
 
+    # Sanitized per-provider request counts, timings, statuses, and token usage.
+    provider_telemetry: dict[str, Any]
+
     # Model-generated Markdown digest awaiting human review.
     compiled_digest: str
 

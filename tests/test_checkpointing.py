@@ -146,6 +146,14 @@ class SqliteRestartSafetyTests(unittest.IsolatedAsyncioTestCase):
             second = PipelineRunner(checkpointer=build_checkpointer(settings))
             resumed_status = await second.status("dur-1")
             self.assertTrue(resumed_status.is_pending)
+            self.assertEqual(
+                resumed_status.values["provider_telemetry"]["openai"]["request_count"],
+                2,
+            )
+            self.assertEqual(
+                resumed_status.values["provider_telemetry"]["tavily"]["request_count"],
+                2,
+            )
 
             completed = await second.resume("dur-1", "approve")
             self.assertFalse(completed.is_pending)

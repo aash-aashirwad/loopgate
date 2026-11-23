@@ -49,6 +49,7 @@ class _FakeResponse:
         "### Core Narrative\nTelemetry improved [1].\n\n"
         "### Extracted Key Metrics\n- Improvement: 12% [1]."
     )
+    usage_metadata = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
 
 
 class _FakeChatOpenAI:
@@ -56,6 +57,15 @@ class _FakeChatOpenAI:
         pass
 
     async def ainvoke(self, _prompt: str) -> _FakeResponse:
+        return _FakeResponse()
+
+
+class _SlowChatOpenAI:
+    def __init__(self, **_: object) -> None:
+        pass
+
+    async def ainvoke(self, _prompt: str) -> _FakeResponse:
+        await asyncio.sleep(30)
         return _FakeResponse()
 
 
@@ -99,6 +109,52 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("### Sources", status.digest)
         self.assertTrue(status.values["extracted_metrics"]["llm_synthesis"])
         self.assertEqual(len(status.values["raw_data"]), 2)
+
+    async def test_provider_telemetry_records_requests_latency_and_tokens(self) -> None:
+        runner = PipelineRunner()
+        status = await runner.start("telemetry trends", thread_id="telemetry")
+
+        telemetry = status.values["provider_telemetry"]
+        tavily = telemetry["tavily"]
+        openai = telemetry["openai"]
+        self.assertEqual(tavily["request_count"], 2)
+        self.assertEqual(tavily["last_operation"], "search")
+        self.assertEqual(tavily["last_status"], "success")
+        self.assertEqual(openai["request_count"], 2)
+        self.assertEqual(openai["last_operation"], "synthesis")
+        self.assertEqual(openai["last_status"], "success")
+        self.assertEqual(
+            openai["token_usage"],
+            {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+        )
+        for provider in (tavily, openai):
+            self.assertEqual(len(provider["requests"]), provider["request_count"])
+            self.assertEqual(
+                provider["total_latency_ms"],
+                round(sum(call["latency_ms"] for call in provider["requests"]), 3),
+            )
+            self.assertTrue(all(call["latency_ms"] >= 0 for call in provider["requests"]))
+        self.assertEqual(status.to_dict()["provider_telemetry"], telemetry)
+        self.assertNotIn("test-openai-key", str(status.to_dict()))
+
+    async def test_overall_deadline_is_a_terminal_sanitized_failure(self) -> None:
+        with patch("src.graph.nodes.ChatOpenAI", _SlowChatOpenAI), patch(
+            "src.pipeline.get_settings",
+            return_value=SimpleNamespace(run_deadline_seconds=0.02),
+        ), self.assertLogs("src.pipeline", level="ERROR"):
+            runner = PipelineRunner()
+            status = await runner.start("slow research", thread_id="deadline")
+
+        self.assertEqual(status.to_dict()["status"], "failed")
+        self.assertEqual(status.next, ())
+        self.assertFalse(status.is_pending)
+        self.assertEqual(status.digest, "")
+        self.assertEqual(
+            status.values["error"], "Research run exceeded the overall deadline."
+        )
+        self.assertNotIn("SlowChat", str(status.to_dict()))
+        with self.assertRaises(PipelineNotAwaitingApproval):
+            await runner.resume("deadline", "approve")
 
     async def test_approve_resumes_to_completion(self) -> None:
         runner = PipelineRunner()

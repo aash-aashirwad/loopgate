@@ -12,7 +12,8 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from src.checkpointing import build_checkpointer
-from src.graph.graph import REVIEW_NODE, build_graph
+from src.config import get_settings
+from src.graph.graph import FAILURE_NODE, REVIEW_NODE, build_graph
 from src.graph.state import GraphState
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ class PipelineStatus:
             "source_count": len(self.values.get("raw_data") or []),
             "research_step": self.values.get("research_step", 0),
             "coverage": self.values.get("coverage_report") or {},
+            "provider_telemetry": self.values.get("provider_telemetry") or {},
             "error": self.values.get("error"),
         }
         if include_digest:
@@ -145,7 +147,7 @@ class PipelineRunner:
     async def start(
         self, topic: str, *, thread_id: str | None = None
     ) -> PipelineStatus:
-        """Create a run and execute until review or a terminal failure."""
+        """Execute until review or terminal failure under the configured deadline."""
         topic = topic.strip()
         if not topic:
             raise ValueError("topic must not be empty")
@@ -159,6 +161,7 @@ class PipelineRunner:
             "coverage_report": {},
             "raw_data": [],
             "extracted_metrics": {},
+            "provider_telemetry": {},
             "compiled_digest": "",
             "approval_status": "pending",
             "error": None,
@@ -168,7 +171,20 @@ class PipelineRunner:
             snapshot = await self.graph.aget_state(self._config(thread_id))
             if snapshot.values:
                 raise PipelineConflict(f"Thread already exists: {thread_id}")
-            await self._drain(initial, thread_id)
+            try:
+                async with asyncio.timeout(get_settings().run_deadline_seconds):
+                    await self._drain(initial, thread_id)
+            except TimeoutError:
+                logger.error("Research run exceeded the overall deadline: %s", thread_id)
+                await self.graph.aupdate_state(
+                    self._config(thread_id),
+                    {
+                        "compiled_digest": "",
+                        "approval_status": "pending",
+                        "error": "Research run exceeded the overall deadline.",
+                    },
+                    as_node=FAILURE_NODE,
+                )
 
         return await self.status(thread_id)
 
@@ -186,7 +202,7 @@ class PipelineRunner:
             snapshot = await self.graph.aget_state(self._config(thread_id))
             if not snapshot.values:
                 raise PipelineNotFound(f"Unknown thread: {thread_id}")
-            if tuple(snapshot.next) != (REVIEW_NODE,):
+            if snapshot.values.get("error") or tuple(snapshot.next) != (REVIEW_NODE,):
                 raise PipelineNotAwaitingApproval(
                     f"Thread {thread_id} is not waiting for approval."
                 )

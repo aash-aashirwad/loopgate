@@ -323,6 +323,7 @@ def create_app(
                 "source_count": 0,
                 "research_step": 0,
                 "coverage": {},
+                "provider_telemetry": {},
                 "error": None,
                 "digest": "",
                 "messages": [],

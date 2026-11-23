@@ -13,7 +13,7 @@ START -> planner -> researcher -> evidence_review -> compiler
                      bounded follow-up                 │             approve/reject
                                                        │                  review_gate
                                                        │                      │
-                                                       └──> END on error    finalize
+                                                       └──> failure ──> END   finalize
                                                                                 │
                                                                                END
 ```
@@ -22,7 +22,7 @@ START -> planner -> researcher -> evidence_review -> compiler
   evidence coverage, normalized sources, compiled digest, `approval_status`
   (`pending` | `approved` | `rejected`), and any provider error. Public run states are
   `running`, `awaiting_approval`, `completed`, and `failed`; status also exposes
-  `research_step` and coverage metadata.
+  `research_step`, coverage metadata, and sanitized per-provider request telemetry.
 - **Checkpoints** – in-process `MemorySaver` by default; set `LOOPGATE_CHECKPOINT_DB`
   to a SQLite file path and every `PipelineRunner` (CLI and API) uses a durable
   `AsyncSqliteSaver` persisted across restarts (`pip install -e ".[sqlite-checkpointer]"`;
@@ -35,6 +35,9 @@ START -> planner -> researcher -> evidence_review -> compiler
   is sufficient, or when a follow-up adds no new sources. A failed follow-up retains
   earlier usable sources; an initial research failure or absence of usable sources remains
   fatal. The compiler, review gate, and finalizer preserve the existing approval lifecycle.
+- **Run deadline** – graph execution is bounded by `LOOPGATE_RUN_DEADLINE_SECONDS`
+  (default 300 seconds). Expiry creates a terminal `failed` checkpoint with no digest
+  or approval prompt. Time spent waiting for a human decision is not part of this deadline.
 - **API** – FastAPI gateway exposes `POST /research` (background execution + optional
   Telegram delivery), `GET /research/{thread_id}`, `GET /health/ready`, and
   `POST /webhook/telegram`. `LOOPGATE_API_KEY` protects research/status with `X-API-Key`;
@@ -104,6 +107,24 @@ Tavily results are normalized, limited to five HTTP(S) sources, deduplicated by 
 and bounded to 4,000 content characters per source. Model output must contain the
 required sections and valid inline citations. Every reviewable digest ends with an
 application-generated `### Sources` manifest mapping citation numbers to source URLs.
+
+### Run deadlines and provider telemetry
+
+`LOOPGATE_RUN_DEADLINE_SECONDS` bounds each research execution from planning through
+compilation (default 300 seconds; positive finite values only). A run that exceeds the
+deadline ends as `failed`, cannot be resumed, and does not send a Telegram approval
+request. Existing provider timeouts and fallback behavior still apply within this limit.
+
+Checkpointed state and `GET /research/{thread_id}` expose a `provider_telemetry` object
+keyed by `tavily` and `openai`. Each provider entry contains:
+
+- `request_count`, `total_latency_ms`, `last_operation`, and `last_status`.
+- A bounded `requests` history with per-call operation, `latency_ms`, and status.
+- Aggregated `token_usage` (`input_tokens`, `output_tokens`, and `total_tokens`) when
+  OpenAI supplies usage; individual OpenAI request entries include the same usage data.
+
+Telemetry contains no prompts, source content, credentials, or provider exception text.
+It is preserved in SQLite checkpoints and remains available after approval or rejection.
 
 ### FastAPI server
 
@@ -181,11 +202,11 @@ python -m unittest discover -s tests -v
 pytest -q
 ```
 
-Tests cover graph planning and bounded evidence loops, interrupt/resume, CLI lifecycle,
-API authorization/readiness, submission tracking, source normalization, citation
-validation, optional local ranking and its fallbacks, provider failure routing, webhook
-validation/retries, SQLite persistence, and complete multipart Telegram delivery without
-making live API calls.
+Tests cover graph planning and bounded evidence loops, overall deadlines, provider
+telemetry, interrupt/resume, CLI lifecycle, API authorization/readiness, submission
+tracking, source normalization, citation validation, optional local ranking and its
+fallbacks, provider failure routing, webhook validation/retries, SQLite persistence,
+and complete multipart Telegram delivery without making live API calls.
 
 Build and smoke-test the distributions with:
 
@@ -207,6 +228,7 @@ See [`.env.example`](.env.example) for the full list:
 | `OPENAI_MODEL` | Model name (default `gpt-4o-mini`) |
 | `TAVILY_API_KEY` | Tavily key for web research and API readiness |
 | `LOOPGATE_MAX_RESEARCH_STEPS` | Maximum planned searches per run; default 2, clamped to 1–5 |
+| `LOOPGATE_RUN_DEADLINE_SECONDS` | Overall planning-through-compilation deadline; default 300 seconds |
 | `LOOPGATE_LOCAL_RANKING` | Opt-in PyTorch query-relevance ranking; default `false` |
 | `LOOPGATE_ENV` | `development` by default; `production` enforces security configuration |
 | `LOOPGATE_API_KEY` | `X-API-Key` required for research/status when configured; required in production |

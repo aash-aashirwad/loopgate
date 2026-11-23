@@ -165,6 +165,12 @@ class OrchestrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(status.values["raw_data"]), 1)
         self.assertTrue(status.values["coverage_report"]["search_error"])
         self.assertNotIn("private", str(status.to_dict()))
+        tavily = status.values["provider_telemetry"]["tavily"]
+        self.assertEqual(tavily["request_count"], 2)
+        self.assertEqual(tavily["last_status"], "error")
+        self.assertEqual(
+            [call["status"] for call in tavily["requests"]], ["success", "error"]
+        )
         self.assertIn("### Sources", status.digest)
 
     async def test_invalid_model_plan_uses_heuristic_queries(self) -> None:

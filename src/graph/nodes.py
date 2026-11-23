@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -43,6 +44,107 @@ def _message(text: str) -> dict[str, list[AIMessage]]:
     return {"messages": [AIMessage(content=text)]}
 
 
+def _openai_token_usage(response: Any) -> dict[str, int]:
+    raw_usage: dict[str, Any] = {}
+    metadata = getattr(response, "response_metadata", None)
+    if isinstance(metadata, dict) and isinstance(metadata.get("token_usage"), dict):
+        raw_usage.update(metadata["token_usage"])
+    usage_metadata = getattr(response, "usage_metadata", None)
+    if isinstance(usage_metadata, dict):
+        raw_usage.update(usage_metadata)
+
+    names = {
+        "input_tokens": ("input_tokens", "prompt_tokens"),
+        "output_tokens": ("output_tokens", "completion_tokens"),
+        "total_tokens": ("total_tokens",),
+    }
+    usage: dict[str, int] = {}
+    for normalized_name, source_names in names.items():
+        for source_name in source_names:
+            value = raw_usage.get(source_name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                usage[normalized_name] = value
+                break
+    if "total_tokens" not in usage and {"input_tokens", "output_tokens"} <= usage.keys():
+        usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+    return usage
+
+
+def _telemetry_update(
+    state: GraphState,
+    *,
+    provider: str,
+    operation: str,
+    latency_ms: float,
+    status: str,
+    token_usage: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    telemetry = dict(state.get("provider_telemetry") or {})
+    previous = dict(telemetry.get(provider) or {})
+    request: dict[str, Any] = {
+        "operation": operation,
+        "latency_ms": latency_ms,
+        "status": status,
+    }
+    if token_usage:
+        request["token_usage"] = token_usage
+
+    summary: dict[str, Any] = {
+        "request_count": int(previous.get("request_count", 0)) + 1,
+        "total_latency_ms": round(
+            float(previous.get("total_latency_ms", 0.0)) + latency_ms, 3
+        ),
+        "last_operation": operation,
+        "last_status": status,
+        "requests": [*(previous.get("requests") or []), request],
+    }
+    previous_usage = previous.get("token_usage")
+    if previous_usage or token_usage:
+        summary["token_usage"] = {
+            name: int((previous_usage or {}).get(name, 0))
+            + int((token_usage or {}).get(name, 0))
+            for name in ("input_tokens", "output_tokens", "total_tokens")
+        }
+    telemetry[provider] = summary
+    return telemetry
+
+
+async def _provider_request(
+    state: GraphState, provider: str, operation: str, call: Any
+) -> tuple[Any, Exception | None, dict[str, Any]]:
+    started = monotonic()
+    try:
+        response = await call
+    except Exception as exc:
+        latency_ms = round(max(0.0, (monotonic() - started) * 1_000), 3)
+        return (
+            None,
+            exc,
+            _telemetry_update(
+                state,
+                provider=provider,
+                operation=operation,
+                latency_ms=latency_ms,
+                status="error",
+            ),
+        )
+
+    latency_ms = round(max(0.0, (monotonic() - started) * 1_000), 3)
+    token_usage = _openai_token_usage(response) if provider == "openai" else None
+    return (
+        response,
+        None,
+        _telemetry_update(
+            state,
+            provider=provider,
+            operation=operation,
+            latency_ms=latency_ms,
+            status="success",
+            token_usage=token_usage,
+        ),
+    )
+
+
 def _fallback_research_plan(topic: str, max_steps: int) -> list[str]:
     queries = [
         f"latest news metrics trends updates on {topic}",
@@ -77,8 +179,10 @@ async def research_planner_node(state: GraphState) -> dict[str, Any]:
     max_steps = min(max(int(getattr(settings, "max_research_steps", 2)), 1), 5)
     fallback = _fallback_research_plan(topic, max_steps) if topic else []
 
-    def _planned_update(queries: list[str], mode: str) -> dict[str, Any]:
-        return {
+    def _planned_update(
+        queries: list[str], mode: str, telemetry: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        update = {
             "research_plan": queries,
             "research_step": 0,
             "coverage_report": {
@@ -89,6 +193,9 @@ async def research_planner_node(state: GraphState) -> dict[str, Any]:
             "error": None,
             **_message(f"Research planner selected {len(queries)} queries ({mode})."),
         }
+        if telemetry is not None:
+            update["provider_telemetry"] = telemetry
+        return update
 
     if not topic or not settings.openai_api_key or not settings.tavily_api_key:
         return _planned_update(fallback, "heuristic")
@@ -110,18 +217,30 @@ Operator topic (JSON data): {json.dumps(topic)}
             timeout=_OPENAI_TIMEOUT_SECONDS,
             max_completion_tokens=_OPENAI_MAX_PLANNING_TOKENS,
         )
-        response = await llm.ainvoke(prompt)
-        if isinstance(response.content, str):
-            plan = _normalize_research_plan(json.loads(response.content), max_steps)
+    except Exception:  # pragma: no cover - depends on external service
+        logger.exception("Research planning setup failed; using heuristic plan")
+        return _planned_update(fallback, "heuristic")
+
+    response, request_error, telemetry = await _provider_request(
+        state, "openai", "planning", llm.ainvoke(prompt)
+    )
+    if request_error is not None:
+        logger.error(
+            "Research planning failed; using heuristic plan", exc_info=request_error
+        )
+        return _planned_update(fallback, "heuristic", telemetry)
+
+    try:
+        content = getattr(response, "content", None)
+        if isinstance(content, str):
+            plan = _normalize_research_plan(json.loads(content), max_steps)
             if plan:
-                return _planned_update(plan, "openai")
+                return _planned_update(plan, "openai", telemetry)
     except (json.JSONDecodeError, TypeError, ValueError):
         logger.warning("Research planner returned invalid JSON; using heuristic plan")
-    except Exception:  # pragma: no cover - depends on external service
-        logger.exception("Research planning failed; using heuristic plan")
     else:
         logger.warning("Research planner returned an invalid plan; using heuristic plan")
-    return _planned_update(fallback, "heuristic")
+    return _planned_update(fallback, "heuristic", telemetry)
 
 
 async def research_node(state: GraphState) -> dict[str, Any]:
@@ -162,7 +281,11 @@ async def research_node(state: GraphState) -> dict[str, Any]:
 
     try:
         # Tavily's client is synchronous; keep the event loop responsive.
-        search_result = await asyncio.to_thread(_search)
+        search_result, request_error, telemetry = await _provider_request(
+            state, "tavily", "search", asyncio.to_thread(_search)
+        )
+        if request_error is not None:
+            raise request_error
         candidates = _normalize_sources(
             search_result.get("results", []), candidate_limit
         )
@@ -184,6 +307,7 @@ async def research_node(state: GraphState) -> dict[str, Any]:
             "raw_data": merged,
             "research_step": step + 1,
             "coverage_report": report,
+            "provider_telemetry": telemetry,
             "approval_status": "pending",
             "error": None,
             **_message(
@@ -206,12 +330,14 @@ async def research_node(state: GraphState) -> dict[str, Any]:
             return {
                 "research_step": step + 1,
                 "coverage_report": report,
+                "provider_telemetry": telemetry,
                 **_message(
                     "Follow-up research failed; compilation will retain existing sources."
                 ),
             }
         return {
             "error": "Research search failed. Check server logs for details.",
+            "provider_telemetry": telemetry,
             "approval_status": "pending",
             **_message("Research node failed during the provider search."),
         }
@@ -402,6 +528,7 @@ def _compile_from_sources(
     state: GraphState,
     *,
     fallback_reason: str,
+    provider_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a reviewable digest from bounded source excerpts without an LLM."""
     topic = state.get("topic") or "General Research"
@@ -442,7 +569,7 @@ def _compile_from_sources(
         f"{metrics}\n\n"
         f"{_source_manifest(raw_data)}"
     )
-    return {
+    update = {
         "compiled_digest": digest,
         "extracted_metrics": {
             "source_count": len(raw_data),
@@ -454,6 +581,9 @@ def _compile_from_sources(
         "error": None,
         **_message(f"Digest compiler used the no-LLM fallback ({fallback_reason})."),
     }
+    if provider_telemetry is not None:
+        update["provider_telemetry"] = provider_telemetry
+    return update
 
 
 def _is_valid_model_digest(content: str, source_count: int) -> bool:
@@ -515,28 +645,46 @@ Source records (JSON data):
             timeout=_OPENAI_TIMEOUT_SECONDS,
             max_completion_tokens=_OPENAI_MAX_COMPLETION_TOKENS,
         )
-        response = await llm.ainvoke(prompt)
-        content = response.content
-        if not isinstance(content, str) or not _is_valid_model_digest(
-            content, len(raw_data)
-        ):
-            return _compile_from_sources(state, fallback_reason="invalid_model_output")
-
-        return {
-            "compiled_digest": _append_source_manifest(content, raw_data),
-            "extracted_metrics": {
-                "source_count": len(raw_data),
-                "research_steps": state.get("research_step", 0),
-                "coverage_status": (state.get("coverage_report") or {}).get("status"),
-                "llm_synthesis": True,
-                "fallback_reason": None,
-            },
-            "error": None,
-            **_message("Digest compiler synthesized validated research into Markdown."),
-        }
     except Exception:  # pragma: no cover - depends on external service
-        logger.exception("Digest compilation failed; using source fallback")
+        logger.exception("Digest compilation setup failed; using source fallback")
         return _compile_from_sources(state, fallback_reason="openai_error")
+
+    response, request_error, telemetry = await _provider_request(
+        state, "openai", "synthesis", llm.ainvoke(prompt)
+    )
+    if request_error is not None:
+        logger.error(
+            "Digest compilation failed; using source fallback", exc_info=request_error
+        )
+        return _compile_from_sources(
+            state,
+            fallback_reason="openai_error",
+            provider_telemetry=telemetry,
+        )
+
+    content = getattr(response, "content", None)
+    if not isinstance(content, str) or not _is_valid_model_digest(
+        content, len(raw_data)
+    ):
+        return _compile_from_sources(
+            state,
+            fallback_reason="invalid_model_output",
+            provider_telemetry=telemetry,
+        )
+
+    return {
+        "compiled_digest": _append_source_manifest(content, raw_data),
+        "extracted_metrics": {
+            "source_count": len(raw_data),
+            "research_steps": state.get("research_step", 0),
+            "coverage_status": (state.get("coverage_report") or {}).get("status"),
+            "llm_synthesis": True,
+            "fallback_reason": None,
+        },
+        "provider_telemetry": telemetry,
+        "error": None,
+        **_message("Digest compiler synthesized validated research into Markdown."),
+    }
 
 
 def route_after_compilation(state: GraphState) -> str:
@@ -544,6 +692,11 @@ def route_after_compilation(state: GraphState) -> str:
     if state.get("error"):
         return "failed"
     return "review"
+
+
+async def failure_node(state: GraphState) -> dict[str, Any]:
+    """Record a terminal failure without entering the human review gate."""
+    return _message("Run terminated before human review.")
 
 
 async def review_gate_node(state: GraphState) -> dict[str, Any]:
