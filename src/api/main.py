@@ -247,7 +247,7 @@ def create_app(
             "Stateful research pipeline with a LangGraph interrupt gate and "
             "Telegram webhook approvals."
         ),
-        version="0.2.0",
+        version="0.2.1",
         lifespan=lifespan,
     )
     app.state.settings = settings

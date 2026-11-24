@@ -47,7 +47,14 @@ START -> planner -> researcher -> evidence_review -> compiler
 
 ## Setup
 
-Python 3.11 or newer is required.
+Python 3.11 or newer is required. Install the published distribution with:
+
+```bash
+pip install loopgate-research
+```
+
+The PyPI distribution is named `loopgate-research`; the CLI command remains `loopgate`.
+For local development, clone the repository and install it with test and SQLite support:
 
 ```bash
 python -m venv venv
@@ -269,11 +276,13 @@ Build and smoke-test the distributions with:
 
 ```bash
 python -m build
-pip install --force-reinstall --no-deps dist/loopgate-*.whl
+pip install --force-reinstall --no-deps dist/*.whl
 loopgate --help
 ```
 
 GitHub Actions runs the suite on Python 3.11 and 3.12 and builds/installs the wheel.
+Publishing a GitHub release builds its distributions and publishes them to PyPI as
+`loopgate-research` using a trusted publisher; no PyPI API token is stored in GitHub.
 
 ## Environment variables
 

@@ -25,6 +25,7 @@ MANIFEST.in                 Includes environment template, license, and constrai
 README.md                   User setup, API examples, webhook registration, deployment limits
 .env.example                Documented environment template; contains placeholders only
 .github/workflows/tests.yml Python 3.11/3.12 tests, build, and wheel-install smoke test
+.github/workflows/publish.yml Trusted PyPI publishing for published GitHub releases
 src/
   main.py                   argparse CLI: run, status, resume, and serve
   config.py                 Frozen Settings dataclass and cached environment loading
@@ -57,7 +58,7 @@ tests/
 data/                       Local SQLite data; gitignored
 ```
 
-The import package is literally named `src`. This is a flat setuptools package discovered with `include = ["src*"]`, not the conventional `src/<package>` layout. Keep imports absolute, such as `from src.pipeline import PipelineRunner`.
+The PyPI distribution is named `loopgate-research`, while the CLI command remains `loopgate`. The import package is literally named `src`. This is a flat setuptools package discovered with `include = ["src*"]`, not the conventional `src/<package>` layout. Keep imports absolute, such as `from src.pipeline import PipelineRunner`.
 
 ## Runtime architecture and state
 
